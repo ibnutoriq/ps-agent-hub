@@ -71,7 +71,9 @@ impl PlatformHost for MockPlatform {
 struct MockPsnTransport {
     online: AtomicBool,
     presence_calls: AtomicUsize,
+    get_calls: AtomicUsize,
     fail_send: AtomicBool,
+    send_delay: Mutex<Duration>,
     sent_messages: Mutex<Vec<String>>,
     incoming: Mutex<VecDeque<PsnResult<Vec<PsnMessage>>>>,
     days_remaining: Mutex<Option<i64>>,
@@ -82,7 +84,9 @@ impl MockPsnTransport {
         Self {
             online: AtomicBool::new(online),
             presence_calls: AtomicUsize::new(0),
+            get_calls: AtomicUsize::new(0),
             fail_send: AtomicBool::new(false),
+            send_delay: Mutex::new(Duration::ZERO),
             sent_messages: Mutex::new(Vec::new()),
             incoming: Mutex::new(VecDeque::new()),
             days_remaining: Mutex::new(Some(30)),
@@ -97,12 +101,20 @@ impl MockPsnTransport {
         self.fail_send.store(fail, Ordering::SeqCst);
     }
 
+    fn set_send_delay(&self, delay: Duration) {
+        *self.send_delay.lock().unwrap() = delay;
+    }
+
     fn sent(&self) -> Vec<String> {
         self.sent_messages.lock().unwrap().clone()
     }
 
     fn presence_calls(&self) -> usize {
         self.presence_calls.load(Ordering::SeqCst)
+    }
+
+    fn get_calls(&self) -> usize {
+        self.get_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -118,6 +130,10 @@ impl PsnTransport for MockPsnTransport {
     }
 
     async fn send_group_message(&self, _group_id: &str, body: &str) -> PsnResult<()> {
+        let delay = *self.send_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         if self.fail_send.load(Ordering::SeqCst) {
             return Err(PsnError::Http("503 PSN unavailable".to_string()));
         }
@@ -130,6 +146,7 @@ impl PsnTransport for MockPsnTransport {
         _group_id: &str,
         _limit: usize,
     ) -> PsnResult<Vec<PsnMessage>> {
+        self.get_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(next) = self.incoming.lock().unwrap().pop_front() {
             return next;
         }
@@ -202,6 +219,15 @@ struct TestHarness {
 
 impl TestHarness {
     fn new(mode: RoutingMode, idle_secs: u64, ps_online: bool) -> Self {
+        Self::with_poll_config(mode, idle_secs, ps_online, PsnPollConfig::default())
+    }
+
+    fn with_poll_config(
+        mode: RoutingMode,
+        idle_secs: u64,
+        ps_online: bool,
+        poll: PsnPollConfig,
+    ) -> Self {
         let tmp = TempDir::new().expect("create tempdir");
         let home = tmp.path().to_path_buf();
         let store = Arc::new(Store::open(&home.join("hub.db")).expect("open store"));
@@ -233,7 +259,7 @@ impl TestHarness {
                 bot_online_id: Some("player_bot".to_string()),
                 platforms: vec!["PS5".to_string(), "PS4".to_string()],
                 lang: Lang::En,
-                poll: PsnPollConfig::default(),
+                poll,
             },
         ));
 
@@ -322,6 +348,22 @@ impl TestHarness {
 async fn response_json(resp: axum::response::Response) -> Value {
     let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn wait_for_condition<F>(timeout: Duration, mut pred: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pred() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]
@@ -530,15 +572,16 @@ async fn long_poll_wakes_immediately_on_resolve_and_syncs_psn() {
         other => panic!("expected DecisionResolved, got {other:?}"),
     }
 
-    // MockPsnTransport received initial prompt AND [OK #1 ...] confirmation
-    let sent = h.psn_transport.sent();
+    // MockPsnTransport received initial prompt AND [OK #1 ...] confirmation (dispatched asynchronously)
     assert!(
-        sent.iter().any(|m| m.contains("[#1 Claude MED]")),
-        "expected PSN prompt, got: {sent:?}"
-    );
-    assert!(
-        sent.iter().any(|m| m.starts_with("[OK #1")),
-        "expected PSN sync confirmation '[OK #1 ...]', got: {sent:?}"
+        wait_for_condition(Duration::from_secs(1), || {
+            let sent = h.psn_transport.sent();
+            sent.iter().any(|m| m.contains("[#1 Claude MED]"))
+                && sent.iter().any(|m| m.starts_with("[OK #1"))
+        })
+        .await,
+        "expected PSN prompt and '[OK #1 ...]' confirmation, got: {:?}",
+        h.psn_transport.sent()
     );
 
     // Second resolve on same decision returns 409 Conflict
@@ -716,18 +759,16 @@ async fn session_grant_auto_allows_medium_but_blocks_high_in_hub() {
     assert_eq!(pending[0].status, RequestStatus::Pending);
 
     // Explicitly deny the HIGH decision so task finishes cleanly
+    let mut deny_resp = DecisionResponse {
+        request_id: "dec-high-1".to_string(),
+        action: DecisionAction::Deny,
+        selected_option: None,
+        text: None,
+        source: ResponseSource::Iphone,
+        resolved_at: chrono::Utc::now().timestamp_millis(),
+    };
     h.hub
-        .resolve(
-            "dec-high-1",
-            DecisionResponse {
-                request_id: "dec-high-1".to_string(),
-                action: DecisionAction::Deny,
-                selected_option: None,
-                text: None,
-                source: ResponseSource::Iphone,
-                resolved_at: chrono::Utc::now().timestamp_millis(),
-            },
-        )
+        .resolve("dec-high-1", &mut deny_resp)
         .await
         .unwrap();
     let high_res = high_task.await.unwrap();
@@ -806,14 +847,19 @@ async fn turn_stop_info_is_non_blocking() {
     // Must not sit in PENDING queue
     assert!(h.hub.store().list_pending().unwrap().is_empty());
 
-    // SSE + PSN + Push all received notification
+    // SSE + PSN + Push all received notification (PSN/Push dispatched asynchronously)
     let evt = tokio::time::timeout(Duration::from_secs(1), sse_rx.recv())
         .await
         .unwrap()
         .unwrap();
     assert!(matches!(evt, HubEvent::DecisionCreated { .. }));
-    assert_eq!(h.psn_transport.sent().len(), 1);
-    assert_eq!(h.push_dispatcher.sent().len(), 1);
+    assert!(
+        wait_for_condition(Duration::from_secs(1), || {
+            h.psn_transport.sent().len() == 1 && h.push_dispatcher.sent().len() == 1
+        })
+        .await,
+        "expected async PSN & Push delivery for turn_stop_info"
+    );
 }
 
 #[tokio::test]
@@ -894,6 +940,32 @@ async fn unauthenticated_requests_rejected_with_401() {
             resp.status(),
             StatusCode::UNAUTHORIZED,
             "expected 401 for {method} {uri}"
+        );
+    }
+
+    // All protected POST routes MUST also return 401 BEFORE JSON body extraction
+    // even when Content-Type is missing and body is empty (Review Focus #5).
+    for uri in [
+        "/v1/hook/decisions",
+        "/v1/decisions/x/resolve",
+        "/v1/mode",
+        "/v1/push/subscribe",
+    ] {
+        let resp = h
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "expected 401 (not 400/415/422) for unauthenticated empty POST {uri}"
         );
     }
 
@@ -1203,6 +1275,13 @@ async fn vapid_key_file_perms_and_expired_subscription_pruning() {
         .await
         .unwrap();
 
+    assert!(
+        wait_for_condition(Duration::from_secs(1), || {
+            h.hub.store().list_push_subscriptions().unwrap().len() == 1
+        })
+        .await,
+        "expected expired push subscription to be pruned asynchronously"
+    );
     let remaining = h.hub.store().list_push_subscriptions().unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].endpoint, "https://push.example/live");
@@ -1442,5 +1521,303 @@ async fn background_psn_bridge_relay_wakes_waiting_hook_on_psn_reply() {
             .await
             .expect("background task did not exit on shutdown")
             .expect("background task panicked");
+    }
+}
+
+#[tokio::test]
+async fn psn_stall_does_not_block_turn_stop_info_or_iphone_resolve() {
+    let h = TestHarness::new(RoutingMode::Ps, 30, true);
+    h.psn_transport.set_send_delay(Duration::from_secs(3));
+    let cookie = h.pair_mobile_cookie().await;
+
+    // 1. Non-blocking turn_stop_info returns immediately (< 300ms) despite 3s PSN delay
+    let info_payload = IncomingHookEvent {
+        id: Some("info-stall-1".to_string()),
+        agent: AgentKind::Codex,
+        kind: DecisionKind::TurnStopInfo,
+        session_id: "sess-stall".to_string(),
+        project_name: "demo".to_string(),
+        tool_name: None,
+        command: None,
+        file_path: None,
+        scope_pattern: None,
+        summary: Some("Task completed".to_string()),
+        detail: "All green".to_string(),
+        options: None,
+        risk: None,
+        blocking: Some(false),
+        ttl_ms: Some(15_000),
+    };
+    let info_resp = tokio::time::timeout(
+        Duration::from_millis(300),
+        h.router().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/hook/decisions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HOOK_TOKEN_HEADER, h.hub.hook_token())
+                .body(Body::from(serde_json::to_vec(&info_payload).unwrap()))
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("turn_stop_info must not be blocked by slow PSN dispatch")
+    .unwrap();
+    assert_eq!(info_resp.status(), StatusCode::OK);
+
+    // 2. Blocking decision: iPhone /resolve and hook wakeup both finish in < 300ms despite 3s PSN delay
+    let mut sse_rx = h.hub.subscribe_events();
+    let hub_clone = h.hub.clone();
+    let hook_task = tokio::spawn(async move {
+        hub_clone
+            .submit_and_wait(IncomingHookEvent {
+                id: Some("dec-stall-1".to_string()),
+                agent: AgentKind::Claude,
+                kind: DecisionKind::ToolApproval,
+                session_id: "sess-stall".to_string(),
+                project_name: "demo".to_string(),
+                tool_name: Some("Bash".to_string()),
+                command: Some("npm test".to_string()),
+                file_path: None,
+                scope_pattern: None,
+                summary: Some("Run: npm test".to_string()),
+                detail: "npm test".to_string(),
+                options: None,
+                risk: Some(RiskLevel::Medium),
+                blocking: Some(true),
+                ttl_ms: Some(15_000),
+            })
+            .await
+            .unwrap()
+    });
+
+    // Wait for DecisionCreated SSE
+    let evt = tokio::time::timeout(Duration::from_millis(300), sse_rx.recv())
+        .await
+        .expect("DecisionCreated SSE must not wait on slow PSN")
+        .unwrap();
+    assert!(matches!(evt, HubEvent::DecisionCreated { .. }));
+
+    let resolve_resp = tokio::time::timeout(
+        Duration::from_millis(300),
+        h.router().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/decisions/dec-stall-1/resolve")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({ "action": "allow", "source": "iphone" }).to_string(),
+                ))
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("iPhone /resolve must not block on slow PSN resolution sync")
+    .unwrap();
+    assert_eq!(resolve_resp.status(), StatusCode::OK);
+
+    let hook_res = tokio::time::timeout(Duration::from_millis(300), hook_task)
+        .await
+        .expect("waiting hook must wake immediately despite slow PSN dispatch")
+        .unwrap();
+    assert_eq!(hook_res.action, DecisionAction::Allow);
+    assert_eq!(hook_res.source, ResponseSource::Iphone);
+}
+
+#[tokio::test]
+async fn high_risk_allow_session_http_resolve_returns_effective_allow_action() {
+    let h = TestHarness::new(RoutingMode::Iphone, 30, false);
+    let cookie = h.pair_mobile_cookie().await;
+    let mut sse_rx = h.hub.subscribe_events();
+
+    let hub_clone = h.hub.clone();
+    let hook_task = tokio::spawn(async move {
+        hub_clone
+            .submit_and_wait(IncomingHookEvent {
+                id: Some("dec-high-downgrade".to_string()),
+                agent: AgentKind::Claude,
+                kind: DecisionKind::ToolApproval,
+                session_id: "sess-hd".to_string(),
+                project_name: "prod".to_string(),
+                tool_name: Some("Bash".to_string()),
+                command: Some("rm -rf /tmp/prod".to_string()),
+                file_path: None,
+                scope_pattern: None,
+                summary: Some("Run: rm -rf /tmp/prod".to_string()),
+                detail: "rm -rf /tmp/prod".to_string(),
+                options: None,
+                risk: Some(RiskLevel::High),
+                blocking: Some(true),
+                ttl_ms: Some(15_000),
+            })
+            .await
+            .unwrap()
+    });
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), sse_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Client sends allow_session on a HIGH risk request; server must downgrade to allow in HTTP body too
+    let resolve_resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/decisions/dec-high-downgrade/resolve")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({ "action": "allow_session", "source": "iphone" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolve_resp.status(), StatusCode::OK);
+    let body = response_json(resolve_resp).await;
+    assert_eq!(
+        body["response"]["action"],
+        json!("allow"),
+        "HTTP response must reflect downgraded effective action 'allow', got: {body}"
+    );
+
+    let hook_res = tokio::time::timeout(Duration::from_secs(2), hook_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hook_res.action, DecisionAction::Allow);
+    assert!(
+        h.hub.list_grants().unwrap().is_empty(),
+        "no session grant may be created for HIGH risk"
+    );
+}
+
+#[tokio::test]
+async fn iphone_mode_resolve_does_not_wake_psn_polling_loop() {
+    let fast_poll = PsnPollConfig {
+        fast_min: Duration::from_millis(10),
+        fast_max: Duration::from_millis(15),
+        fast_window: Duration::from_secs(60),
+        slow_min: Duration::from_millis(20),
+        slow_max: Duration::from_millis(25),
+        default_cooldown: Duration::from_secs(1),
+        fetch_limit: 5,
+    };
+    let h = TestHarness::with_poll_config(RoutingMode::Iphone, 30, true, fast_poll);
+    let cookie = h.pair_mobile_cookie().await;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handles = h.hub.spawn_background_tasks(shutdown_rx);
+
+    let mut sse_rx = h.hub.subscribe_events();
+
+    // Submit two pending decisions in Iphone-only mode
+    let hub1 = h.hub.clone();
+    let t1 = tokio::spawn(async move {
+        hub1.submit_and_wait(IncomingHookEvent {
+            id: Some("dec-ip-1".to_string()),
+            agent: AgentKind::Claude,
+            kind: DecisionKind::ToolApproval,
+            session_id: "sess-ip".to_string(),
+            project_name: "app".to_string(),
+            tool_name: Some("Bash".to_string()),
+            command: Some("npm test".to_string()),
+            file_path: None,
+            scope_pattern: None,
+            summary: Some("Run: npm test".to_string()),
+            detail: "npm test".to_string(),
+            options: None,
+            risk: Some(RiskLevel::Medium),
+            blocking: Some(true),
+            ttl_ms: Some(15_000),
+        })
+        .await
+        .unwrap()
+    });
+    let hub2 = h.hub.clone();
+    let t2 = tokio::spawn(async move {
+        hub2.submit_and_wait(IncomingHookEvent {
+            id: Some("dec-ip-2".to_string()),
+            agent: AgentKind::Claude,
+            kind: DecisionKind::ToolApproval,
+            session_id: "sess-ip".to_string(),
+            project_name: "app".to_string(),
+            tool_name: Some("Bash".to_string()),
+            command: Some("npm run lint".to_string()),
+            file_path: None,
+            scope_pattern: None,
+            summary: Some("Run: npm run lint".to_string()),
+            detail: "npm run lint".to_string(),
+            options: None,
+            risk: Some(RiskLevel::Medium),
+            blocking: Some(true),
+            ttl_ms: Some(15_000),
+        })
+        .await
+        .unwrap()
+    });
+
+    // Wait for both DecisionCreated events
+    for _ in 0..2 {
+        let _ = tokio::time::timeout(Duration::from_secs(2), sse_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // Resolve first decision while second remains PENDING
+    let resp1 = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/decisions/dec-ip-1/resolve")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({ "action": "allow", "source": "iphone" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let _ = t1.await.unwrap();
+
+    // Wait several poll intervals; PSN must NOT have been polled because neither decision was sent to PSN
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        h.psn_transport.get_calls(),
+        0,
+        "resolving an Iphone-only decision must not wake PsnBridge polling loop"
+    );
+
+    // Cleanly resolve second decision and shut down
+    let resp2 = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/decisions/dec-ip-2/resolve")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({ "action": "deny", "source": "iphone" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let _ = t2.await.unwrap();
+
+    let _ = shutdown_tx.send(true);
+    for handle in handles {
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

@@ -18,7 +18,7 @@ use web_push::{
 };
 
 const VAPID_FILE_NAME: &str = "vapid.json";
-const DEFAULT_VAPID_SUBJECT: &str = "mailto:ps-agent-hub@localhost";
+const DEFAULT_VAPID_SUBJECT: &str = "mailto:noreply@ps-agent-hub.example";
 const DEFAULT_PUSH_TTL_SECS: u32 = 300;
 
 fn default_vapid_subject() -> String {
@@ -385,6 +385,12 @@ mod tests {
         let keys1 = VapidKeys::load_or_generate(tmp.path()).unwrap();
         assert_eq!(keys1.private_key.len(), 43);
         assert_eq!(keys1.public_key.len(), 87);
+        assert!(
+            !keys1.subject.contains("localhost"),
+            "VAPID subject must not use localhost (rejected by Apple APNs): {}",
+            keys1.subject
+        );
+        assert_eq!(keys1.subject, "mailto:noreply@ps-agent-hub.example");
 
         let keys2 = VapidKeys::load_or_generate(tmp.path()).unwrap();
         assert_eq!(keys1, keys2);

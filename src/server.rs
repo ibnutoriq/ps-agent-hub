@@ -1,7 +1,8 @@
 use crate::hub::{Hub, IncomingHookEvent, DEFAULT_SESSION_TTL_MS};
 use crate::model::{DecisionAction, DecisionResponse, ResponseSource, RoutingMode};
 use crate::store::{PushSubscriptionRecord, ResolveOutcome};
-use axum::extract::{Path, State};
+use axum::extract::{FromRequestParts, Path, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -24,6 +25,42 @@ pub const SESSION_COOKIE_NAME: &str = "ps_hub_session";
 enum AuthPrincipal {
     SessionCookie,
     HookBearer,
+}
+
+/// Extractor that enforces `X-PS-Hub-Hook-Token` BEFORE any request body extraction.
+struct HookAuth;
+
+impl FromRequestParts<Arc<Hub>> for HookAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<Hub>,
+    ) -> Result<Self, Self::Rejection> {
+        if extract_hook_auth(state, &parts.headers) {
+            Ok(Self)
+        } else {
+            Err(unauthorized())
+        }
+    }
+}
+
+/// Extractor that enforces user auth (`Cookie: ps_hub_session=...` or `Authorization: Bearer ...`)
+/// BEFORE any request body extraction.
+struct UserAuth(AuthPrincipal);
+
+impl FromRequestParts<Arc<Hub>> for UserAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<Hub>,
+    ) -> Result<Self, Self::Rejection> {
+        match authenticate_user(state, &parts.headers) {
+            Some(principal) => Ok(Self(principal)),
+            None => Err(unauthorized()),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,26 +239,18 @@ async fn pair_consume_handler(
 }
 
 async fn hook_should_intercept_handler(
+    _auth: HookAuth,
     State(hub): State<Arc<Hub>>,
-    headers: HeaderMap,
 ) -> Response {
-    if !extract_hook_auth(&hub, &headers) {
-        return unauthorized();
-    }
-
     let resp = hub.should_intercept_response().await;
     (StatusCode::OK, Json(resp)).into_response()
 }
 
 async fn hook_decisions_handler(
+    _auth: HookAuth,
     State(hub): State<Arc<Hub>>,
-    headers: HeaderMap,
     Json(event): Json<IncomingHookEvent>,
 ) -> Response {
-    if !extract_hook_auth(&hub, &headers) {
-        return unauthorized();
-    }
-
     match hub.submit_and_wait(event).await {
         Ok(decision_resp) => (StatusCode::OK, Json(decision_resp)).into_response(),
         Err(err) => {
@@ -231,11 +260,7 @@ async fn hook_decisions_handler(
     }
 }
 
-async fn state_handler(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
-    if authenticate_user(&hub, &headers).is_none() {
-        return unauthorized();
-    }
-
+async fn state_handler(_auth: UserAuth, State(hub): State<Arc<Hub>>) -> Response {
     match hub.state_snapshot() {
         Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
         Err(err) => {
@@ -245,11 +270,7 @@ async fn state_handler(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Respo
     }
 }
 
-async fn events_handler(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
-    if authenticate_user(&hub, &headers).is_none() {
-        return unauthorized();
-    }
-
+async fn events_handler(_auth: UserAuth, State(hub): State<Arc<Hub>>) -> Response {
     let rx = hub.subscribe_events();
     let initial_snapshot = hub
         .state_snapshot()
@@ -297,21 +318,17 @@ async fn events_handler(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Resp
 }
 
 async fn resolve_decision_handler(
+    UserAuth(principal): UserAuth,
     State(hub): State<Arc<Hub>>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<ResolveRequest>,
 ) -> Response {
-    let Some(principal) = authenticate_user(&hub, &headers) else {
-        return unauthorized();
-    };
-
     let source = body.source.unwrap_or(match principal {
         AuthPrincipal::SessionCookie => ResponseSource::Iphone,
         AuthPrincipal::HookBearer => ResponseSource::MacCli,
     });
 
-    let resp = DecisionResponse {
+    let mut resp = DecisionResponse {
         request_id: id.clone(),
         action: body.action,
         selected_option: body.selected_option,
@@ -320,7 +337,7 @@ async fn resolve_decision_handler(
         resolved_at: Utc::now().timestamp_millis(),
     };
 
-    match hub.resolve(&id, resp.clone()).await {
+    match hub.resolve(&id, &mut resp).await {
         Ok(ResolveOutcome::Resolved(request)) => (
             StatusCode::OK,
             Json(json!({
@@ -345,14 +362,10 @@ async fn resolve_decision_handler(
 }
 
 async fn set_mode_handler(
+    _auth: UserAuth,
     State(hub): State<Arc<Hub>>,
-    headers: HeaderMap,
     Json(body): Json<SetModeRequest>,
 ) -> Response {
-    if authenticate_user(&hub, &headers).is_none() {
-        return unauthorized();
-    }
-
     match hub.set_mode(body.mode) {
         Ok(()) => (StatusCode::OK, Json(json!({ "mode": body.mode }))).into_response(),
         Err(err) => {
@@ -362,11 +375,7 @@ async fn set_mode_handler(
     }
 }
 
-async fn list_grants_handler(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
-    if authenticate_user(&hub, &headers).is_none() {
-        return unauthorized();
-    }
-
+async fn list_grants_handler(_auth: UserAuth, State(hub): State<Arc<Hub>>) -> Response {
     match hub.list_grants() {
         Ok(grants) => (StatusCode::OK, Json(json!({ "grants": grants }))).into_response(),
         Err(err) => {
@@ -377,14 +386,10 @@ async fn list_grants_handler(State(hub): State<Arc<Hub>>, headers: HeaderMap) ->
 }
 
 async fn revoke_grant_handler(
+    _auth: UserAuth,
     State(hub): State<Arc<Hub>>,
-    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if authenticate_user(&hub, &headers).is_none() {
-        return unauthorized();
-    }
-
     match hub.revoke_grant(&id) {
         Ok(true) => (StatusCode::OK, Json(json!({ "ok": true, "revoked": true }))).into_response(),
         Ok(false) => error_response(StatusCode::NOT_FOUND, "not_found"),
@@ -395,11 +400,7 @@ async fn revoke_grant_handler(
     }
 }
 
-async fn vapid_key_handler(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
-    if authenticate_user(&hub, &headers).is_none() {
-        return unauthorized();
-    }
-
+async fn vapid_key_handler(_auth: UserAuth, State(hub): State<Arc<Hub>>) -> Response {
     (
         StatusCode::OK,
         Json(json!({ "public_key": hub.vapid_public_key() })),
@@ -408,13 +409,11 @@ async fn vapid_key_handler(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> R
 }
 
 async fn push_subscribe_handler(
+    _auth: UserAuth,
     State(hub): State<Arc<Hub>>,
     headers: HeaderMap,
     Json(body): Json<PushSubscribeRequest>,
 ) -> Response {
-    if authenticate_user(&hub, &headers).is_none() {
-        return unauthorized();
-    }
 
     let endpoint = body.endpoint.trim().to_string();
     let (p256dh, auth) = match body.keys {

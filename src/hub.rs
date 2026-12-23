@@ -561,8 +561,7 @@ impl Hub {
             let _ = self.event_tx.send(HubEvent::DecisionCreated {
                 request: req.clone(),
             });
-            self.dispatch_channels(&req, send_psn, send_push, false)
-                .await;
+            self.spawn_dispatch_channels(req, send_psn, send_push, false);
             return Ok(info_resp);
         }
 
@@ -580,15 +579,14 @@ impl Hub {
         });
 
         let urgent = req.risk == RiskLevel::High;
-        self.dispatch_channels(&req, send_psn, send_push, urgent)
-            .await;
+        self.spawn_dispatch_channels(req.clone(), send_psn, send_push, urgent);
 
         let remaining_ms = req.expires_at.saturating_sub(now_ms()).max(0) as u64;
         match tokio::time::timeout(Duration::from_millis(remaining_ms), rx).await {
             Ok(Ok(resp)) => Ok(resp),
             Ok(Err(_)) | Err(_) => {
                 self.remove_waiter(&req.id);
-                self.remove_psn_notified(&req.id);
+                let was_sent_to_psn = self.remove_psn_notified(&req.id);
 
                 let _ = self.store.expire_overdue(now_ms().max(req.expires_at));
                 if let Ok(Some(record)) = self.store.get_decision(&req.id) {
@@ -597,8 +595,10 @@ impl Hub {
                     }
                 }
 
-                if let Some(ref psn) = self.psn {
-                    psn.notify_queue_changed();
+                if was_sent_to_psn {
+                    if let Some(ref psn) = self.psn {
+                        psn.notify_queue_changed();
+                    }
                 }
                 let _ = self.event_tx.send(HubEvent::DecisionExpired {
                     request_id: req.id.clone(),
@@ -617,51 +617,55 @@ impl Hub {
         }
     }
 
-    async fn dispatch_channels(
+    fn spawn_dispatch_channels(
         &self,
-        req: &DecisionRequest,
+        req: DecisionRequest,
         send_psn: bool,
         send_push: bool,
         urgent: bool,
     ) {
-        let psn_fut = async {
-            if send_psn {
-                if let Some(ref psn) = self.psn {
-                    match tokio::time::timeout(DISPATCH_TIMEOUT, psn.send_decision_prompt(req))
-                        .await
+        if send_psn {
+            if let Some(psn) = self.psn.clone() {
+                let req_psn = req.clone();
+                tokio::spawn(async move {
+                    match tokio::time::timeout(
+                        DISPATCH_TIMEOUT,
+                        psn.send_decision_prompt(&req_psn),
+                    )
+                    .await
                     {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => {
                             warn!(
                                 "PSN prompt dispatch failed for {} (non-fatal, mobile still active): {err}",
-                                req.id
+                                req_psn.id
                             );
                         }
                         Err(_) => {
                             warn!(
                                 "PSN prompt dispatch timed out for {} (non-fatal, mobile still active)",
-                                req.id
+                                req_psn.id
                             );
                         }
                     }
+                });
+            }
+        }
+
+        if send_push {
+            let push = Arc::clone(&self.push);
+            tokio::spawn(async move {
+                if tokio::time::timeout(DISPATCH_TIMEOUT, push.notify_decision(&req, urgent))
+                    .await
+                    .is_err()
+                {
+                    warn!("WebPush dispatch timed out for {} (non-fatal)", req.id);
                 }
-            }
-        };
-
-        let push_fut = async {
-            if send_push {
-                let _ = tokio::time::timeout(
-                    DISPATCH_TIMEOUT,
-                    self.push.notify_decision(req, urgent),
-                )
-                .await;
-            }
-        };
-
-        tokio::join!(psn_fut, push_fut);
+            });
+        }
     }
 
-    pub async fn resolve(&self, id: &str, mut resp: DecisionResponse) -> Result<ResolveOutcome> {
+    pub async fn resolve(&self, id: &str, resp: &mut DecisionResponse) -> Result<ResolveOutcome> {
         resp.request_id = id.to_string();
         if resp.resolved_at == 0 {
             resp.resolved_at = now_ms();
@@ -676,7 +680,7 @@ impl Hub {
             }
         }
 
-        let outcome = self.store.resolve_decision(id, &resp)?;
+        let outcome = self.store.resolve_decision(id, resp)?;
         if let ResolveOutcome::Resolved(ref req) = outcome {
             // Only create session grant for non-HIGH risk requests.
             if resp.action == DecisionAction::AllowSession && req.risk != RiskLevel::High {
@@ -705,27 +709,37 @@ impl Hub {
             });
 
             let was_sent_to_psn = self.remove_psn_notified(&req.id);
-            if let Some(ref psn) = self.psn {
-                if resp.source != ResponseSource::PlayStation && was_sent_to_psn {
-                    match tokio::time::timeout(
-                        DISPATCH_TIMEOUT,
-                        psn.send_resolution_sync(req, resp.source),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            warn!(
-                                "PSN resolution sync failed for {} (non-fatal): {err}",
-                                req.id
-                            );
-                        }
-                        Err(_) => {
-                            warn!("PSN resolution sync timed out for {} (non-fatal)", req.id);
-                        }
-                    }
-                } else {
+            if was_sent_to_psn {
+                if let Some(psn) = self.psn.clone() {
+                    // Synchronously notify queue change so PsnBridge stops polling immediately when empty.
                     psn.notify_queue_changed();
+
+                    if resp.source != ResponseSource::PlayStation {
+                        let req_sync = req.clone();
+                        let source = resp.source;
+                        tokio::spawn(async move {
+                            match tokio::time::timeout(
+                                DISPATCH_TIMEOUT,
+                                psn.send_resolution_sync(&req_sync, source),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    warn!(
+                                        "PSN resolution sync failed for {} (non-fatal): {err}",
+                                        req_sync.id
+                                    );
+                                }
+                                Err(_) => {
+                                    warn!(
+                                        "PSN resolution sync timed out for {} (non-fatal)",
+                                        req_sync.id
+                                    );
+                                }
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -786,9 +800,12 @@ impl Hub {
         let now = now_ms();
         let expired = self.store.expire_overdue(now)?;
         let count = expired.len();
+        let mut any_psn_notified = false;
 
         for req in expired {
-            self.remove_psn_notified(&req.id);
+            if self.remove_psn_notified(&req.id) {
+                any_psn_notified = true;
+            }
             if let Some(tx) = self.remove_waiter(&req.id) {
                 let _ = tx.send(DecisionResponse {
                     request_id: req.id.clone(),
@@ -805,7 +822,7 @@ impl Hub {
             });
         }
 
-        if count > 0 {
+        if any_psn_notified {
             if let Some(ref psn) = self.psn {
                 psn.notify_queue_changed();
             }
