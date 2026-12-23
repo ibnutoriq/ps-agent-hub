@@ -747,6 +747,8 @@ pub(crate) fn resolve_answer_text(
     String::new()
 }
 
+pub(crate) const DEFAULT_AFFIRMATIVE_REPLY: &str = "Yes, please proceed.";
+
 pub(crate) fn deny_reason(resp: &DecisionResponse) -> String {
     resp.text
         .as_deref()

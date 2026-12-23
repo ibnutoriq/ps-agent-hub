@@ -479,6 +479,57 @@ fn claude_stop_question_vs_info() {
 }
 
 #[test]
+fn claude_stop_yes_no_question_allow_and_continue_without_text() {
+    let adapter = ClaudeAdapter;
+    let yes_no_raw = json!({
+        "session_id": "claude-sess-yn",
+        "cwd": "/Users/dev/web-app",
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "last_assistant_message": "Should I deploy the hotfix to staging now?"
+    })
+    .to_string();
+
+    let parsed = adapter
+        .parse_stdin("Stop", &yes_no_raw)
+        .expect("parse yes/no Stop question");
+    assert_eq!(parsed.kind, DecisionKind::TurnStopQuestion);
+    assert!(parsed.blocking);
+    assert!(parsed.options.is_none());
+
+    for action in [
+        DecisionAction::Allow,
+        DecisionAction::AllowSession,
+        DecisionAction::Continue,
+    ] {
+        let out = adapter.format_response(
+            "Stop",
+            &parsed,
+            &make_resp(action, None, None, ResponseSource::PlayStation),
+        );
+        assert_eq!(out.exit_code, 0);
+        let val = parse_stdout_json(&out);
+        assert_eq!(val["decision"], json!("block"));
+        assert_eq!(val["reason"], json!("Yes, please proceed."));
+    }
+
+    // Empty Answer / Deny / DeferLocal still return allow_empty()
+    for action in [
+        DecisionAction::Answer,
+        DecisionAction::Deny,
+        DecisionAction::DeferLocal,
+    ] {
+        let out = adapter.format_response(
+            "Stop",
+            &parsed,
+            &make_resp(action, None, None, ResponseSource::PlayStation),
+        );
+        assert_eq!(out.exit_code, 0);
+        assert!(out.stdout.is_none());
+    }
+}
+
+#[test]
 fn codex_pretool_and_permission_formats() {
     let adapter = CodexAdapter;
     assert_eq!(
@@ -873,6 +924,71 @@ fn antigravity_stop_reads_transcript_and_continues() {
         .expect("parse plain Stop");
     assert_eq!(parsed_plain.kind, DecisionKind::TurnStopInfo);
     assert!(!parsed_plain.blocking);
+}
+
+#[test]
+fn antigravity_stop_yes_no_question_allow_and_continue_without_text() {
+    let adapter = AntigravityAdapter;
+    let tmp = TempDir::new().expect("tempdir");
+    let transcript = tmp.path().join("yes_no.jsonl");
+    std::fs::write(
+        &transcript,
+        json!({ "role": "assistant", "content": "Should I run the full integration suite now?" })
+            .to_string(),
+    )
+    .expect("write yes/no transcript");
+
+    let raw = json!({
+        "conversationId": "agy-conv-yn",
+        "workspacePaths": ["/Users/dev/ps-agent-hub"],
+        "transcriptPath": transcript.to_string_lossy(),
+        "continuationActive": false
+    })
+    .to_string();
+
+    let parsed = adapter
+        .parse_stdin("Stop", &raw)
+        .expect("parse yes/no Antigravity Stop");
+    assert_eq!(parsed.kind, DecisionKind::TurnStopQuestion);
+    assert!(parsed.blocking);
+    assert!(parsed.options.is_none());
+
+    for action in [
+        DecisionAction::Allow,
+        DecisionAction::AllowSession,
+        DecisionAction::Continue,
+    ] {
+        let out = adapter.format_response(
+            "Stop",
+            &parsed,
+            &make_resp(action, None, None, ResponseSource::PlayStation),
+        );
+        assert_eq!(out.exit_code, 0);
+        let val = parse_stdout_json(&out);
+        assert_exact_object_keys(&val, &["decision", "reason"]);
+        assert_eq!(
+            val,
+            json!({
+                "decision": "continue",
+                "reason": "Yes, please proceed."
+            })
+        );
+    }
+
+    // Empty Answer / Deny / DeferLocal still return allow_empty()
+    for action in [
+        DecisionAction::Answer,
+        DecisionAction::Deny,
+        DecisionAction::DeferLocal,
+    ] {
+        let out = adapter.format_response(
+            "Stop",
+            &parsed,
+            &make_resp(action, None, None, ResponseSource::PlayStation),
+        );
+        assert_eq!(out.exit_code, 0);
+        assert!(out.stdout.is_none());
+    }
 }
 
 #[tokio::test]

@@ -2,7 +2,7 @@ use crate::agents::{
     build_tool_approval_event, build_turn_stop_info, deny_reason, detect_stop_question,
     extract_bool, extract_options_array, extract_project_name, extract_session_id, extract_str,
     extract_tool_input, extract_tool_name, read_last_assistant_message_from_jsonl,
-    resolve_answer_text, AgentAdapter, HookOutput, ParsedHookEvent,
+    resolve_answer_text, AgentAdapter, HookOutput, ParsedHookEvent, DEFAULT_AFFIRMATIVE_REPLY,
 };
 use crate::model::{
     AgentKind, DecisionAction, DecisionKind, DecisionResponse, HookSafetyMode, RiskLevel,
@@ -214,10 +214,7 @@ fn format_stop(parsed: &ParsedHookEvent, resp: &DecisionResponse) -> HookOutput 
     }
 
     match resp.action {
-        DecisionAction::Answer
-        | DecisionAction::Continue
-        | DecisionAction::Allow
-        | DecisionAction::AllowSession => {
+        DecisionAction::Answer => {
             let reply = resolve_answer_text(resp, parsed.options.as_deref());
             if reply.is_empty() {
                 HookOutput::allow_empty()
@@ -227,6 +224,18 @@ fn format_stop(parsed: &ParsedHookEvent, resp: &DecisionResponse) -> HookOutput 
                     "reason": reply
                 }))
             }
+        }
+        DecisionAction::Continue | DecisionAction::Allow | DecisionAction::AllowSession => {
+            let reply = resolve_answer_text(resp, parsed.options.as_deref());
+            let reason = if reply.is_empty() {
+                DEFAULT_AFFIRMATIVE_REPLY.to_string()
+            } else {
+                reply
+            };
+            HookOutput::stdout_json(&json!({
+                "decision": "continue",
+                "reason": reason
+            }))
         }
         DecisionAction::Deny | DecisionAction::DeferLocal => HookOutput::allow_empty(),
     }
