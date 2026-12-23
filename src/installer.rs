@@ -31,8 +31,8 @@ impl HookPaths {
     }
 
     pub fn default_user_paths() -> Result<Self> {
-        let home = dirs::home_dir()
-            .ok_or_else(|| anyhow!("unable to determine user home directory"))?;
+        let home =
+            dirs::home_dir().ok_or_else(|| anyhow!("unable to determine user home directory"))?;
         Ok(Self::from_home(&home))
     }
 
@@ -118,23 +118,26 @@ pub fn install_hooks(
     Ok(outcomes)
 }
 
-pub fn uninstall_hooks(
-    paths: &HookPaths,
-    agents: &[AgentKind],
-) -> Result<Vec<HookInstallOutcome>> {
+pub fn uninstall_hooks(paths: &HookPaths, agents: &[AgentKind]) -> Result<Vec<HookInstallOutcome>> {
     let mut outcomes = Vec::with_capacity(agents.len());
     for &agent in agents {
         let path = paths.path_for(agent).to_path_buf();
         let outcome = match agent {
-            AgentKind::Claude => {
-                uninstall_hooks_map_file(agent, &path, &["PermissionRequest", "PreToolUse", "Stop"])?
-            }
-            AgentKind::Codex => {
-                uninstall_hooks_map_file(agent, &path, &["PermissionRequest", "PreToolUse", "Stop"])?
-            }
-            AgentKind::GeminiCli => {
-                uninstall_hooks_map_file(agent, &path, &["BeforeTool", "Notification", "AfterAgent"])?
-            }
+            AgentKind::Claude => uninstall_hooks_map_file(
+                agent,
+                &path,
+                &["PermissionRequest", "PreToolUse", "Stop"],
+            )?,
+            AgentKind::Codex => uninstall_hooks_map_file(
+                agent,
+                &path,
+                &["PermissionRequest", "PreToolUse", "Stop"],
+            )?,
+            AgentKind::GeminiCli => uninstall_hooks_map_file(
+                agent,
+                &path,
+                &["BeforeTool", "Notification", "AfterAgent"],
+            )?,
             AgentKind::Antigravity => uninstall_antigravity(&path)?,
         };
         outcomes.push(outcome);
@@ -145,9 +148,9 @@ pub fn uninstall_hooks(
 fn format_hook_command(bin_path: &Path, agent: AgentKind, event: &str) -> String {
     let bin_raw = bin_path.to_string_lossy();
     // Quote unless every character is known to be shell-safe (allowlist, not a metachar blocklist).
-    let needs_quoting = bin_raw.chars().any(|c| {
-        !c.is_ascii_alphanumeric() && !matches!(c, '/' | '.' | '_' | '-' | '+' | ':')
-    });
+    let needs_quoting = bin_raw
+        .chars()
+        .any(|c| !c.is_ascii_alphanumeric() && !matches!(c, '/' | '.' | '_' | '-' | '+' | ':'));
     let bin_formatted = if needs_quoting {
         format!("'{}'", bin_raw.replace('\'', "'\\''"))
     } else {
@@ -311,11 +314,7 @@ fn write_json_with_backup(
     })
 }
 
-fn upsert_event_hook_entry(
-    root: &mut Value,
-    event_name: &str,
-    entry: Value,
-) -> Result<()> {
+fn upsert_event_hook_entry(root: &mut Value, event_name: &str, entry: Value) -> Result<()> {
     let root_obj = root
         .as_object_mut()
         .ok_or_else(|| anyhow!("hook config root must be a JSON object"))?;

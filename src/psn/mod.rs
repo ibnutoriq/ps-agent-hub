@@ -99,11 +99,7 @@ pub trait PsnTransport: Send + Sync {
 
     async fn send_group_message(&self, group_id: &str, body: &str) -> PsnResult<()>;
 
-    async fn get_group_messages(
-        &self,
-        group_id: &str,
-        limit: usize,
-    ) -> PsnResult<Vec<PsnMessage>>;
+    async fn get_group_messages(&self, group_id: &str, limit: usize) -> PsnResult<Vec<PsnMessage>>;
 
     fn refresh_token_days_remaining(&self) -> Option<i64>;
 }
@@ -251,7 +247,11 @@ impl PsnBridge {
     fn reset_cooldown_if_matching(&self, expected_until_ms: i64) {
         let changed = match self.health.write() {
             Ok(mut guard) => {
-                if *guard == (PsnHealth::Cooldown { until_ms: expected_until_ms }) {
+                if *guard
+                    == (PsnHealth::Cooldown {
+                        until_ms: expected_until_ms,
+                    })
+                {
                     *guard = PsnHealth::Healthy;
                     true
                 } else {
@@ -283,7 +283,9 @@ impl PsnBridge {
         };
 
         if changed {
-            let _ = self.event_tx.send(PsnBridgeEvent::HealthChanged(next.clone()));
+            let _ = self
+                .event_tx
+                .send(PsnBridgeEvent::HealthChanged(next.clone()));
             if matches!(next, PsnHealth::Healthy) {
                 self.wake_notify.notify_one();
             }
@@ -488,9 +490,8 @@ impl PsnBridge {
             }
 
             let started = *active_since.get_or_insert_with(Instant::now);
-            let deadline = *next_poll_deadline.get_or_insert_with(|| {
-                Instant::now() + self.compute_poll_delay(started.elapsed())
-            });
+            let deadline = *next_poll_deadline
+                .get_or_insert_with(|| Instant::now() + self.compute_poll_delay(started.elapsed()));
 
             let ready_to_poll = tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => true,
@@ -712,7 +713,9 @@ impl PsnBridge {
 
                 let Some(text) = selected_text else {
                     let msg = match self.config.lang {
-                        Lang::En => format!("[#{}] Option {} is not available", req.short_id, choice),
+                        Lang::En => {
+                            format!("[#{}] Option {} is not available", req.short_id, choice)
+                        }
                         Lang::Id => format!("[#{}] Opsi {} tidak tersedia", req.short_id, choice),
                     };
                     let _ = self.send_reply(&msg).await;
@@ -1041,7 +1044,9 @@ mod tests {
         let (_tmp, store, bridge) = test_bridge(Arc::clone(&transport), fast_poll_config());
         let mut events = bridge.subscribe_events();
 
-        let req = store.create_decision(make_decision(RiskLevel::High)).unwrap();
+        let req = store
+            .create_decision(make_decision(RiskLevel::High))
+            .unwrap();
         let now = Utc::now().timestamp_millis();
 
         // Bare `y` must keep HIGH risk PENDING and send `[! HIGH RISK]` warning.
@@ -1326,13 +1331,8 @@ mod tests {
 
         // Verify PsnTokenState math for 60-day token at day 55.
         let now_secs = 1_700_000_000i64;
-        let state = PsnTokenState::from_oauth_response(
-            "a".into(),
-            "r".into(),
-            3600,
-            60 * 86_400,
-            now_secs,
-        );
+        let state =
+            PsnTokenState::from_oauth_response("a".into(), "r".into(), 3600, 60 * 86_400, now_secs);
         assert_eq!(state.days_until_refresh_expiry(now_secs + 54 * 86_400), 6);
         assert_eq!(state.days_until_refresh_expiry(now_secs + 55 * 86_400), 5);
     }
@@ -1500,13 +1500,11 @@ mod tests {
             lang: Lang::En,
             poll: fast_poll_config(),
         };
-        let bridge = Arc::new(PsnBridge::new(
-            transport.clone(),
-            Arc::clone(&store),
-            cfg,
-        ));
+        let bridge = Arc::new(PsnBridge::new(transport.clone(), Arc::clone(&store), cfg));
 
-        let req = store.create_decision(make_decision(RiskLevel::High)).unwrap();
+        let req = store
+            .create_decision(make_decision(RiskLevel::High))
+            .unwrap();
         let now = Utc::now().timestamp_millis();
 
         // Third-party stranger and bot account sending `y!` must be ignored.

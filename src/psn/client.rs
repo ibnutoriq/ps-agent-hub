@@ -412,7 +412,8 @@ impl RustPsnClient {
             segs.push(trimmed);
             segs.push("profile2");
         }
-        url.query_pairs_mut().append_pair("fields", "accountId,onlineId");
+        url.query_pairs_mut()
+            .append_pair("fields", "accountId,onlineId");
 
         let json = self.authed_get_json(url.as_str()).await?;
         let account_id = json
@@ -487,11 +488,7 @@ impl PsnTransport for RustPsnClient {
     }
 
     /// Endpoint 5: Fetches recent messages from the PlayStation group thread, sorted oldest-first.
-    async fn get_group_messages(
-        &self,
-        group_id: &str,
-        limit: usize,
-    ) -> PsnResult<Vec<PsnMessage>> {
+    async fn get_group_messages(&self, group_id: &str, limit: usize) -> PsnResult<Vec<PsnMessage>> {
         let mut url = Url::parse(&format!(
             "{}/gamingLoungeGroups/v1/groups",
             self.api_base_url
@@ -717,7 +714,11 @@ fn parse_group_summaries(json: &Value) -> Vec<PsnGroupSummary> {
 
         let group_name = group
             .get("groupName")
-            .and_then(|gn| gn.get("value").and_then(Value::as_str).or_else(|| gn.as_str()))
+            .and_then(|gn| {
+                gn.get("value")
+                    .and_then(Value::as_str)
+                    .or_else(|| gn.as_str())
+            })
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
@@ -1138,7 +1139,11 @@ mod tests {
             sent[0].chars().count(),
             sent[0]
         );
-        assert!(sent[0].ends_with("..."), "expected ellipsis truncation: {}", sent[0]);
+        assert!(
+            sent[0].ends_with("..."),
+            "expected ellipsis truncation: {}",
+            sent[0]
+        );
         assert!(!sent[0].contains("https://"));
         assert!(!sent[0].contains("192.168.1.50"));
     }

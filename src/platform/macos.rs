@@ -152,8 +152,18 @@ impl PlatformHost for MacOsHost {
     fn render_service_manifest(&self, bin_path: &Path, home_dir: &Path) -> String {
         let escaped_bin = xml_escape(&bin_path.to_string_lossy());
         let escaped_home = xml_escape(&home_dir.to_string_lossy());
-        let stdout_log = xml_escape(&home_dir.join("logs").join("daemon.out.log").to_string_lossy());
-        let stderr_log = xml_escape(&home_dir.join("logs").join("daemon.err.log").to_string_lossy());
+        let stdout_log = xml_escape(
+            &home_dir
+                .join("logs")
+                .join("daemon.out.log")
+                .to_string_lossy(),
+        );
+        let stderr_log = xml_escape(
+            &home_dir
+                .join("logs")
+                .join("daemon.err.log")
+                .to_string_lossy(),
+        );
 
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\

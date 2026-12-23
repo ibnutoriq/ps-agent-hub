@@ -428,23 +428,23 @@ fn skip_wrapper_flags<'a>(args: &'a [&'a str], value_flags: &[&str]) -> &'a [&'a
 
 fn is_high_risk_command(cmd: &str, args: &[&str]) -> bool {
     match cmd {
-        "rm" => {
-            args.iter().any(|a| {
-                *a == "--recursive"
-                    || *a == "--force"
-                    || (*a == "/" || *a == "/*" || *a == "~" || *a == "~/*")
-                    || (a.starts_with('-')
-                        && !a.starts_with("--")
-                        && a.chars().skip(1).any(|c| matches!(c, 'r' | 'R' | 'f')))
-            })
-        }
+        "rm" => args.iter().any(|a| {
+            *a == "--recursive"
+                || *a == "--force"
+                || (*a == "/" || *a == "/*" || *a == "~" || *a == "~/*")
+                || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && a.chars().skip(1).any(|c| matches!(c, 'r' | 'R' | 'f')))
+        }),
         "shred" | "srm" | "dd" | "mkfs" | "fdisk" | "parted" | "shutdown" | "reboot" | "halt"
         | "poweroff" | "chown" | "killall" => true,
         c if c.starts_with("mkfs.") => true,
         "diskutil" => args
             .first()
             .is_some_and(|a| a.to_ascii_lowercase().starts_with("erase")),
-        "kill" | "pkill" => args.iter().any(|a| *a == "-9" || *a == "-KILL" || *a == "-SIGKILL"),
+        "kill" | "pkill" => args
+            .iter()
+            .any(|a| *a == "-9" || *a == "-KILL" || *a == "-SIGKILL"),
         "chmod" => args.iter().any(|a| {
             *a == "777"
                 || *a == "0777"
@@ -479,8 +479,7 @@ fn is_high_risk_command(cmd: &str, args: &[&str]) -> bool {
             })
         }
         "netlify" => {
-            args.first() == Some(&"deploy")
-                && args.iter().any(|a| a.eq_ignore_ascii_case("--prod"))
+            args.first() == Some(&"deploy") && args.iter().any(|a| a.eq_ignore_ascii_case("--prod"))
         }
         "terraform" | "tofu" => matches!(args.first(), Some(&"destroy" | &"apply")),
         "aws" => args.first() == Some(&"s3") && args.get(1) == Some(&"rm"),
@@ -552,7 +551,9 @@ fn is_high_risk_git(args: &[&str]) -> bool {
         "reset" => rest.contains(&"--hard"),
         "clean" => rest.iter().any(|a| {
             *a == "--force"
-                || (a.starts_with('-') && !a.starts_with("--") && a.chars().skip(1).any(|c| c == 'f'))
+                || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && a.chars().skip(1).any(|c| c == 'f'))
         }),
         "branch" => rest.contains(&"-D"),
         "checkout" => rest.contains(&"--") && rest.contains(&"."),
@@ -579,10 +580,15 @@ fn is_read_only_command(cmd: &str, args: &[&str]) -> bool {
             match subcmd {
                 "status" | "diff" | "log" | "show" | "rev-parse" | "describe" | "shortlog"
                 | "blame" => true,
-                "branch" => !args.iter().any(|a| {
-                    matches!(*a, "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete")
-                }),
-                "remote" => args.len() <= 2 && !args.iter().any(|a| matches!(*a, "add" | "remove" | "rm" | "set-url")),
+                "branch" => !args
+                    .iter()
+                    .any(|a| matches!(*a, "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete")),
+                "remote" => {
+                    args.len() <= 2
+                        && !args
+                            .iter()
+                            .any(|a| matches!(*a, "add" | "remove" | "rm" | "set-url"))
+                }
                 "tag" => args.contains(&"-l") || args.contains(&"--list") || args.len() == 1,
                 _ => false,
             }
@@ -951,9 +957,7 @@ fn is_env_assignment(token: &str) -> bool {
         return false;
     };
     !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !name.starts_with(|c: char| c.is_ascii_digit())
 }
 

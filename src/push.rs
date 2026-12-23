@@ -47,7 +47,9 @@ impl VapidKeys {
                 let mut keys: Self = serde_json::from_str(&raw)
                     .with_context(|| format!("failed to parse VAPID keys at {}", path.display()))?;
                 let partial = VapidSignatureBuilder::from_base64_no_sub(&keys.private_key)
-                    .map_err(|err| anyhow!("invalid VAPID private key in {}: {err}", path.display()))?;
+                    .map_err(|err| {
+                        anyhow!("invalid VAPID private key in {}: {err}", path.display())
+                    })?;
                 let derived_pub = URL_SAFE_NO_PAD.encode(partial.get_public_key());
                 if keys.public_key != derived_pub {
                     keys.public_key = derived_pub;
@@ -213,11 +215,8 @@ impl PushDispatcher for RealPushDispatcher {
         payload: &PushNotificationPayload,
         urgency: PushUrgency,
     ) -> std::result::Result<(), PushSendError> {
-        let sub_info = SubscriptionInfo::new(
-            sub.endpoint.clone(),
-            sub.p256dh.clone(),
-            sub.auth.clone(),
-        );
+        let sub_info =
+            SubscriptionInfo::new(sub.endpoint.clone(), sub.p256dh.clone(), sub.auth.clone());
 
         let mut sig_builder = self.partial_vapid.clone().add_sub_info(&sub_info);
         sig_builder.add_claim("sub", self.subject.as_str());

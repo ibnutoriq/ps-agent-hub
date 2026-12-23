@@ -3,9 +3,7 @@ use ps_agent_hub::hub::{Hub, IncomingHookEvent};
 use ps_agent_hub::installer::{
     all_agents, backup_path_for, install_hooks, parse_agent_list, uninstall_hooks, HookPaths,
 };
-use ps_agent_hub::model::{
-    AgentKind, DecisionAction, DecisionKind, Lang, RiskLevel, RoutingMode,
-};
+use ps_agent_hub::model::{AgentKind, DecisionAction, DecisionKind, Lang, RiskLevel, RoutingMode};
 use ps_agent_hub::platform::PlatformHost;
 use ps_agent_hub::push::WebPushService;
 use ps_agent_hub::server::build_router;
@@ -218,8 +216,10 @@ fn install_hooks_preserves_existing_hooks_creates_bak_and_is_idempotent() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|g| g.get("matcher").and_then(Value::as_str) == Some("AskUserQuestion")
-            && count_strings_containing(g, "--agent claude --event PreToolUse") == 1));
+        .any(
+            |g| g.get("matcher").and_then(Value::as_str) == Some("AskUserQuestion")
+                && count_strings_containing(g, "--agent claude --event PreToolUse") == 1
+        ));
     assert_eq!(
         count_strings_containing(
             &claude["hooks"]["Stop"],
@@ -263,7 +263,10 @@ fn install_hooks_preserves_existing_hooks_creates_bak_and_is_idempotent() {
             .into_iter()
             .find(|m| m.get("command").and_then(Value::as_str) == Some(expected_cmd.as_str()))
             .expect("managed gemini hook object");
-        assert_eq!(managed.get("name").and_then(Value::as_str), Some("ps-agent-hub"));
+        assert_eq!(
+            managed.get("name").and_then(Value::as_str),
+            Some("ps-agent-hub")
+        );
         assert_eq!(managed.get("type").and_then(Value::as_str), Some("command"));
         assert_eq!(managed.get("timeout").and_then(Value::as_u64), Some(600));
     }
@@ -398,8 +401,14 @@ fn install_hooks_creates_missing_files_without_backup_and_updates_bin_path() {
         &paths.antigravity_hooks,
     ] {
         let content = fs::read_to_string(path).unwrap();
-        assert!(!content.contains("/old/ps-hub"), "stale bin path in {path:?}");
-        assert!(content.contains("/new/ps-hub"), "missing new bin path in {path:?}");
+        assert!(
+            !content.contains("/old/ps-hub"),
+            "stale bin path in {path:?}"
+        );
+        assert!(
+            content.contains("/new/ps-hub"),
+            "missing new bin path in {path:?}"
+        );
     }
 }
 
@@ -469,10 +478,17 @@ fn cli_init_and_pair_create_secure_files_and_consumable_token() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(&home).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         for secret in ["config.json", "auth.json", "vapid.json"] {
             assert_eq!(
-                fs::metadata(home.join(secret)).unwrap().permissions().mode() & 0o777,
+                fs::metadata(home.join(secret))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o600
             );
         }
@@ -510,7 +526,10 @@ fn cli_init_and_pair_create_secure_files_and_consumable_token() {
     let store = Store::open(&home.join("hub.db")).unwrap();
     let cookie = store.consume_pairing_token(token, 60_000).unwrap();
     assert!(cookie.is_some());
-    assert!(store.consume_pairing_token(token, 60_000).unwrap().is_none());
+    assert!(store
+        .consume_pairing_token(token, 60_000)
+        .unwrap()
+        .is_none());
 }
 
 struct MockHost;
@@ -832,7 +851,9 @@ fn cli_hook_subcommand_honors_safety_modes_and_exit_codes() {
         .stdin
         .take()
         .unwrap()
-        .write_all(br#"{"tool_name":"shell","tool_input":{"command":"rm -rf /tmp/x"},"cwd":"/tmp/demo"}"#)
+        .write_all(
+            br#"{"tool_name":"shell","tool_input":{"command":"rm -rf /tmp/x"},"cwd":"/tmp/demo"}"#,
+        )
         .unwrap();
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -862,7 +883,9 @@ fn cli_hook_subcommand_honors_safety_modes_and_exit_codes() {
         .stdin
         .take()
         .unwrap()
-        .write_all(br#"{"tool_name":"Bash","tool_input":{"command":"cargo test"},"cwd":"/tmp/demo"}"#)
+        .write_all(
+            br#"{"tool_name":"Bash","tool_input":{"command":"cargo test"},"cwd":"/tmp/demo"}"#,
+        )
         .unwrap();
     let out2 = child2.wait_with_output().unwrap();
     assert_eq!(out2.status.code(), Some(0));

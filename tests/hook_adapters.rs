@@ -64,7 +64,12 @@ impl PlatformHost for MockPlatform {
         Ok(self.idle_secs.load(Ordering::SeqCst))
     }
 
-    fn confirm_local(&self, _title: &str, _message: &str, _risk: RiskLevel) -> anyhow::Result<bool> {
+    fn confirm_local(
+        &self,
+        _title: &str,
+        _message: &str,
+        _risk: RiskLevel,
+    ) -> anyhow::Result<bool> {
         self.confirm_calls.fetch_add(1, Ordering::SeqCst);
         match *self.confirm_behavior.lock().unwrap() {
             ConfirmBehavior::Allow => Ok(true),
@@ -124,9 +129,8 @@ impl LiveHubServer {
             ..HubConfig::default()
         };
 
-        let hub = Arc::new(
-            Hub::new(home, config, store, platform, None, push).expect("create hub"),
-        );
+        let hub =
+            Arc::new(Hub::new(home, config, store, platform, None, push).expect("create hub"));
         let hook_token = hub.hook_token().to_string();
         let app = build_router(hub.clone());
 

@@ -297,7 +297,8 @@ fn mask_key_value_secrets(input: &str) -> String {
             if is_secret_key_name(key) && key_end < bytes.len() && bytes[key_end] == b'=' {
                 let val_start = key_end + 1;
                 let mut val_end = val_start;
-                if val_start < bytes.len() && (bytes[val_start] == b'"' || bytes[val_start] == b'\'')
+                if val_start < bytes.len()
+                    && (bytes[val_start] == b'"' || bytes[val_start] == b'\'')
                 {
                     let quote = bytes[val_start];
                     val_end = val_start + 1;
@@ -460,8 +461,8 @@ fn neutralize_ipv4(input: &str) -> String {
         let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'.');
         if prev_ok && bytes[i].is_ascii_digit() {
             if let Some((end, octets)) = parse_ipv4_at(input, i) {
-                let next_ok =
-                    end == bytes.len() || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'.');
+                let next_ok = end == bytes.len()
+                    || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'.');
                 if next_ok {
                     out.push_str(&octets.join(" [dot] "));
                     i = end;
@@ -517,7 +518,9 @@ fn neutralize_web_tlds(input: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        if bytes[i] == b'.' && i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-')
+        if bytes[i] == b'.'
+            && i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-')
         {
             let tld_start = i + 1;
             let mut tld_end = tld_start;
@@ -622,14 +625,26 @@ mod tests {
             ip_out.contains("192 [dot] 168 [dot] 1 [dot] 50:8080"),
             "got: {ip_out}"
         );
-        assert!(ip_out.contains("10 [dot] 0 [dot] 0 [dot] 1"), "got: {ip_out}");
+        assert!(
+            ip_out.contains("10 [dot] 0 [dot] 0 [dot] 1"),
+            "got: {ip_out}"
+        );
 
         let secret_out = sanitize_for_psn(
             "key=sk-abc12345678901234567890 token=ghp_1234567890abcdef1234567890 Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig API_KEY=secret123 TOKEN=my_secret_tok",
         );
-        assert!(!secret_out.contains("sk-abc12345678901234567890"), "got: {secret_out}");
-        assert!(!secret_out.contains("ghp_1234567890abcdef1234567890"), "got: {secret_out}");
-        assert!(!secret_out.contains("eyJhbGciOiJIUzI1NiJ9"), "got: {secret_out}");
+        assert!(
+            !secret_out.contains("sk-abc12345678901234567890"),
+            "got: {secret_out}"
+        );
+        assert!(
+            !secret_out.contains("ghp_1234567890abcdef1234567890"),
+            "got: {secret_out}"
+        );
+        assert!(
+            !secret_out.contains("eyJhbGciOiJIUzI1NiJ9"),
+            "got: {secret_out}"
+        );
         assert!(!secret_out.contains("secret123"), "got: {secret_out}");
         assert!(!secret_out.contains("my_secret_tok"), "got: {secret_out}");
         assert!(secret_out.contains("[REDACTED]"), "got: {secret_out}");
@@ -707,7 +722,10 @@ mod tests {
                     "chunk {idx} exceeded 240 chars ({}): {chunk}",
                     chunk.chars().count()
                 );
-                assert!(!chunk.contains("https://"), "url not sanitized in chunk: {chunk}");
+                assert!(
+                    !chunk.contains("https://"),
+                    "url not sanitized in chunk: {chunk}"
+                );
                 assert!(
                     !chunk.contains("supersecret999"),
                     "secret leaked in chunk: {chunk}"
@@ -808,7 +826,13 @@ mod tests {
         // 3. UserQuestion with options
         let mut uq_opts = base.clone();
         uq_opts.kind = DecisionKind::UserQuestion;
-        uq_opts.options = Some(vec!["A".into(), "B".into(), "C".into(), "D".into(), "E".into()]);
+        uq_opts.options = Some(vec![
+            "A".into(),
+            "B".into(),
+            "C".into(),
+            "D".into(),
+            "E".into(),
+        ]);
         assert!(format_psn_prompt(&uq_opts, Lang::En).ends_with("Reply: #4 1-5 / d4 / i4"));
         assert!(format_psn_prompt(&uq_opts, Lang::Id).ends_with("Balas: #4 1-5 / d4 / i4"));
 

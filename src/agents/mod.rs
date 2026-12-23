@@ -4,9 +4,7 @@ pub mod codex;
 pub mod gemini;
 
 use crate::hub::IncomingHookEvent;
-use crate::model::{
-    AgentKind, DecisionKind, DecisionResponse, HookSafetyMode, RiskLevel,
-};
+use crate::model::{AgentKind, DecisionKind, DecisionResponse, HookSafetyMode, RiskLevel};
 use crate::risk::{classify_risk, extract_scope_pattern, summarize_request};
 use anyhow::Result;
 use serde_json::Value;
@@ -211,7 +209,7 @@ fn strip_fenced_code_blocks(text: &str) -> String {
 
 fn strip_markdown_emphasis(line: &str) -> String {
     line.trim()
-        .trim_start_matches(|c: char| matches!(c, '#' | '>' | ' '))
+        .trim_start_matches(['#', '>', ' '])
         .trim()
         .trim_matches(|c: char| matches!(c, '*' | '_'))
         .trim()
@@ -221,7 +219,7 @@ fn strip_markdown_emphasis(line: &str) -> String {
 fn is_question_line(line: &str) -> bool {
     let trimmed = line
         .trim()
-        .trim_end_matches(|c: char| matches!(c, '*' | '_' | '"' | '\'' | ')' | '`' | ' '));
+        .trim_end_matches(['*', '_', '"', '\'', ')', '`', ' ']);
     trimmed.ends_with('?') && trimmed.len() >= 3
 }
 
@@ -551,7 +549,14 @@ pub(crate) fn extract_tool_input(val: &Value) -> Value {
     let Some(obj) = val.as_object() else {
         return Value::Null;
     };
-    for key in ["tool_input", "toolInput", "input", "arguments", "parameters", "args"] {
+    for key in [
+        "tool_input",
+        "toolInput",
+        "input",
+        "arguments",
+        "parameters",
+        "args",
+    ] {
         if let Some(v) = obj.get(key) {
             return v.clone();
         }
@@ -634,11 +639,13 @@ pub(crate) fn compute_local_risk(
     let cmd_opt = command.map(str::trim).filter(|s| !s.is_empty());
     let file_opt = file_path.map(str::trim).filter(|s| !s.is_empty());
     match (cmd_opt, file_opt) {
-        (Some(cmd), Some(fp)) => classify_risk(kind, tool_name, cmd)
-            .max(classify_risk(kind, tool_name, fp)),
+        (Some(cmd), Some(fp)) => {
+            classify_risk(kind, tool_name, cmd).max(classify_risk(kind, tool_name, fp))
+        }
         (Some(cmd), None) => classify_risk(kind, tool_name, cmd),
-        (None, Some(fp)) => classify_risk(kind, tool_name, fp)
-            .max(classify_risk(kind, tool_name, detail)),
+        (None, Some(fp)) => {
+            classify_risk(kind, tool_name, fp).max(classify_risk(kind, tool_name, detail))
+        }
         (None, None) => classify_risk(kind, tool_name, detail),
     }
 }
@@ -658,11 +665,8 @@ pub(crate) fn build_tool_approval_event(agent: AgentKind, root: &Value) -> Parse
         file_path.as_deref(),
         &detail,
     );
-    let scope_pattern = extract_scope_pattern(
-        tool_name.as_deref(),
-        command.as_deref(),
-        &project_name,
-    );
+    let scope_pattern =
+        extract_scope_pattern(tool_name.as_deref(), command.as_deref(), &project_name);
     let summary = summarize_request(
         tool_name.as_deref(),
         command.as_deref(),
@@ -689,7 +693,11 @@ pub(crate) fn build_tool_approval_event(agent: AgentKind, root: &Value) -> Parse
     }
 }
 
-pub(crate) fn build_turn_stop_info(agent: AgentKind, root: &Value, text: String) -> ParsedHookEvent {
+pub(crate) fn build_turn_stop_info(
+    agent: AgentKind,
+    root: &Value,
+    text: String,
+) -> ParsedHookEvent {
     let session_id = extract_session_id(root);
     let project_name = extract_project_name(root);
     let first_line = text
@@ -722,14 +730,16 @@ pub(crate) fn build_turn_stop_info(agent: AgentKind, root: &Value, text: String)
     }
 }
 
-pub(crate) fn resolve_answer_text(
-    resp: &DecisionResponse,
-    options: Option<&[String]>,
-) -> String {
+pub(crate) fn resolve_answer_text(resp: &DecisionResponse, options: Option<&[String]>) -> String {
     if let Some(opt_idx) = resp.selected_option {
         if opt_idx >= 1 {
             if let Some(opt_text) = options.and_then(|opts| opts.get((opt_idx - 1) as usize)) {
-                if let Some(extra) = resp.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(extra) = resp
+                    .text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     if extra != opt_text && extra != opt_idx.to_string() {
                         return format!("{opt_text} ({extra})");
                     }
@@ -738,7 +748,12 @@ pub(crate) fn resolve_answer_text(
             }
         }
     }
-    if let Some(text) = resp.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(text) = resp
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return text.to_string();
     }
     if let Some(opt_idx) = resp.selected_option {

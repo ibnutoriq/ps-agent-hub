@@ -124,6 +124,7 @@ pub struct NewDecision {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // short-lived return value; boxing would only add noise
 pub enum ResolveOutcome {
     Resolved(DecisionRequest),
     AlreadyResolved,
@@ -323,9 +324,11 @@ impl Store {
             ResolveOutcome::Resolved(record.request)
         } else {
             let exists: Option<i64> = tx
-                .query_row("SELECT 1 FROM decisions WHERE id = ?1", params![id], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    "SELECT 1 FROM decisions WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
                 .optional()
                 .context("failed to check decision existence")?;
             if exists.is_some() {
@@ -744,9 +747,8 @@ fn row_to_decision_record(row: &Row<'_>) -> rusqlite::Result<DecisionRecord> {
         AgentKind::from_str(&agent_raw).map_err(|err| sql_conversion_err(2, err.to_string()))?;
 
     let kind_raw: String = row.get(3)?;
-    let kind = decision_kind_from_str(&kind_raw).ok_or_else(|| {
-        sql_conversion_err(3, format!("unknown decision kind: {kind_raw}"))
-    })?;
+    let kind = decision_kind_from_str(&kind_raw)
+        .ok_or_else(|| sql_conversion_err(3, format!("unknown decision kind: {kind_raw}")))?;
 
     let options_json: Option<String> = row.get(10)?;
     let options = match options_json {
@@ -942,7 +944,10 @@ mod tests {
         let store = Store::open(&db_path).expect("open store");
 
         let created = store
-            .create_decision_at(sample_decision(Some("dec-race-1"), RiskLevel::Medium), 1_000)
+            .create_decision_at(
+                sample_decision(Some("dec-race-1"), RiskLevel::Medium),
+                1_000,
+            )
             .expect("create decision");
         assert_eq!(created.status, RequestStatus::Pending);
 
@@ -994,7 +999,10 @@ mod tests {
             .filter(|r| matches!(r, ResolveOutcome::AlreadyResolved))
             .count();
 
-        assert_eq!(resolved_count, 1, "expected exactly 1 winner: {r1:?}, {r2:?}");
+        assert_eq!(
+            resolved_count, 1,
+            "expected exactly 1 winner: {r1:?}, {r2:?}"
+        );
         assert_eq!(
             already_count, 1,
             "expected exactly 1 AlreadyResolved: {r1:?}, {r2:?}"

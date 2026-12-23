@@ -13,8 +13,7 @@ use url::Url;
 pub const FAST_PATH_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 pub const FAST_PATH_TIMEOUT: Duration = Duration::from_secs(6);
 pub const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(560);
-pub const FAIL_CLOSED_REASON: &str =
-    "PS Hub unreachable / approval timed out — blocked for safety";
+pub const FAIL_CLOSED_REASON: &str = "PS Hub unreachable / approval timed out — blocked for safety";
 
 #[derive(Debug)]
 enum FastPathResult {
@@ -121,9 +120,7 @@ pub async fn run_hook(
         return HookOutput::allow_empty();
     }
 
-    if response.action == DecisionAction::DeferLocal
-        || response.source == ResponseSource::Timeout
-    {
+    if response.action == DecisionAction::DeferLocal || response.source == ResponseSource::Timeout {
         return match safety_mode {
             HookSafetyMode::NativePreserving => adapter.format_response(event, &parsed, &response),
             HookSafetyMode::DelegatedGatekeeper => adapter.format_response(
@@ -164,8 +161,7 @@ pub fn run_hook_sync(
         Err(err) => {
             warn!("failed to build tokio runtime for hook: {err}");
             let adapter = agents::adapter_for(agent);
-            let safety_mode =
-                safety_override.unwrap_or_else(|| adapter.default_safety_mode(event));
+            let safety_mode = safety_override.unwrap_or_else(|| adapter.default_safety_mode(event));
             let parsed = adapter
                 .parse_stdin(event, stdin_raw)
                 .unwrap_or_else(|_| ParsedHookEvent::fallback_for_parse_error(agent));

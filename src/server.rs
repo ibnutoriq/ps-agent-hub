@@ -251,7 +251,10 @@ async fn sw_asset_handler() -> Response {
     serve_embedded_asset(
         "sw.js",
         "application/javascript; charset=utf-8",
-        &[("service-worker-allowed", "/"), ("cache-control", "no-cache")],
+        &[
+            ("service-worker-allowed", "/"),
+            ("cache-control", "no-cache"),
+        ],
     )
 }
 
@@ -315,10 +318,7 @@ async fn pair_consume_handler(
     }
 }
 
-async fn hook_should_intercept_handler(
-    _auth: HookAuth,
-    State(hub): State<Arc<Hub>>,
-) -> Response {
+async fn hook_should_intercept_handler(_auth: HookAuth, State(hub): State<Arc<Hub>>) -> Response {
     let resp = hub.should_intercept_response().await;
     (StatusCode::OK, Json(resp)).into_response()
 }
@@ -332,7 +332,10 @@ async fn hook_decisions_handler(
         Ok(decision_resp) => (StatusCode::OK, Json(decision_resp)).into_response(),
         Err(err) => {
             warn!("hook submit_and_wait failed: {err}");
-            error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed to submit decision")
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to submit decision",
+            )
         }
     }
 }
@@ -342,7 +345,10 @@ async fn state_handler(_auth: UserAuth, State(hub): State<Arc<Hub>>) -> Response
         Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
         Err(err) => {
             warn!("state_snapshot failed: {err}");
-            error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed to load hub state")
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to load hub state",
+            )
         }
     }
 }
@@ -491,7 +497,6 @@ async fn push_subscribe_handler(
     headers: HeaderMap,
     Json(body): Json<PushSubscribeRequest>,
 ) -> Response {
-
     let endpoint = body.endpoint.trim().to_string();
     let (p256dh, auth) = match body.keys {
         Some(keys) => (keys.p256dh.trim().to_string(), keys.auth.trim().to_string()),

@@ -53,7 +53,12 @@ impl PlatformHost for MockPlatform {
         Ok(self.idle_secs.load(Ordering::SeqCst))
     }
 
-    fn confirm_local(&self, _title: &str, _message: &str, _risk: RiskLevel) -> anyhow::Result<bool> {
+    fn confirm_local(
+        &self,
+        _title: &str,
+        _message: &str,
+        _risk: RiskLevel,
+    ) -> anyhow::Result<bool> {
         Ok(false)
     }
 
@@ -790,10 +795,7 @@ async fn session_grant_auto_allows_medium_but_blocks_high_in_hub() {
         source: ResponseSource::Iphone,
         resolved_at: chrono::Utc::now().timestamp_millis(),
     };
-    h.hub
-        .resolve("dec-high-1", &mut deny_resp)
-        .await
-        .unwrap();
+    h.hub.resolve("dec-high-1", &mut deny_resp).await.unwrap();
     let high_res = high_task.await.unwrap();
     assert_eq!(high_res.action, DecisionAction::Deny);
 
@@ -864,7 +866,8 @@ async fn turn_stop_info_is_non_blocking() {
     .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let decision_resp: DecisionResponse = serde_json::from_value(response_json(resp).await).unwrap();
+    let decision_resp: DecisionResponse =
+        serde_json::from_value(response_json(resp).await).unwrap();
     assert_eq!(decision_resp.action, DecisionAction::Continue);
 
     // Must not sit in PENDING queue
@@ -958,7 +961,11 @@ async fn unauthenticated_requests_rejected_with_401() {
         } else {
             Body::empty()
         };
-        let resp = h.router().oneshot(builder.body(req_body).unwrap()).await.unwrap();
+        let resp = h
+            .router()
+            .oneshot(builder.body(req_body).unwrap())
+            .await
+            .unwrap();
         assert_eq!(
             resp.status(),
             StatusCode::UNAUTHORIZED,
@@ -1169,10 +1176,7 @@ async fn psn_handoff_phone_and_resolve_events_wire_into_hub() {
         .unwrap();
     assert!(matches!(
         handoff_evt,
-        HubEvent::HandoffPhone {
-            short_id: 1,
-            ..
-        }
+        HubEvent::HandoffPhone { short_id: 1, .. }
     ));
     let pushes = h.push_dispatcher.sent();
     assert!(
@@ -1273,7 +1277,8 @@ async fn vapid_key_file_perms_and_expired_subscription_pruning() {
         assert_eq!(sub_resp.status(), StatusCode::OK);
     }
 
-    h.push_dispatcher.expire_endpoint("https://push.example/dead");
+    h.push_dispatcher
+        .expire_endpoint("https://push.example/dead");
 
     // Trigger non-blocking push notification
     let _ = h
@@ -1518,14 +1523,16 @@ async fn background_psn_bridge_relay_wakes_waiting_hook_on_psn_reply() {
         .unwrap();
 
     // Queue a PSN reply 'y' from main player and trigger a single poll
-    h.psn_transport.incoming.lock().unwrap().push_back(Ok(vec![
-        PsnMessage {
+    h.psn_transport
+        .incoming
+        .lock()
+        .unwrap()
+        .push_back(Ok(vec![PsnMessage {
             id: "psn-msg-1".to_string(),
             sender_online_id: "player_main".to_string(),
             body: "y".to_string(),
             created_at_ms: chrono::Utc::now().timestamp_millis() + 1_000,
-        },
-    ]));
+        }]));
     let processed = h.hub.psn().unwrap().poll_once().await.unwrap();
     assert_eq!(processed, 1);
 
@@ -2139,12 +2146,17 @@ async fn psn_http_error_keeps_state_and_sse_serializable() {
 
     h.psn_transport.set_fail_send(true);
     let hub = h.hub.clone();
-    let hook_task =
-        tokio::spawn(async move { hub.submit_and_wait(bash_event("dec-err", "s", "npm test")).await });
+    let hook_task = tokio::spawn(async move {
+        hub.submit_and_wait(bash_event("dec-err", "s", "npm test"))
+            .await
+    });
 
     // The live stream reports the error instead of dying on serialization.
     let frames = read_sse_until(&mut live, "503 PSN unavailable").await;
-    assert!(frames.contains("event: psn_health_changed"), "got: {frames}");
+    assert!(
+        frames.contains("event: psn_health_changed"),
+        "got: {frames}"
+    );
     assert!(frames.contains(r#""state":"error""#), "got: {frames}");
 
     // GET /v1/state still answers with a structured error.
@@ -2224,7 +2236,8 @@ async fn slow_presence_check_still_routes_hook_to_playstation_in_auto_mode() {
     assert!(FAST_PATH_TIMEOUT > PRESENCE_CHECK_TIMEOUT);
 
     let h = TestHarness::new(RoutingMode::Auto, 60, true);
-    h.psn_transport.set_presence_delay(Duration::from_millis(500));
+    h.psn_transport
+        .set_presence_delay(Duration::from_millis(500));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());

@@ -3,9 +3,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use ps_agent_hub::config::{ensure_secure_dir, resolve_home_dir, HubConfig, DEFAULT_BIND_ADDR};
 use ps_agent_hub::hook_cmd;
 use ps_agent_hub::hub::{load_or_create_hook_token, AuthFile, Hub, HubStateSnapshot};
-use ps_agent_hub::installer::{
-    install_hooks, parse_agent_list, uninstall_hooks, HookPaths,
-};
+use ps_agent_hub::installer::{install_hooks, parse_agent_list, uninstall_hooks, HookPaths};
 use ps_agent_hub::model::{
     AgentKind, DecisionAction, DecisionRequest, HookSafetyMode, Lang, ResponseSource, RoutingMode,
     SessionGrant,
@@ -263,9 +261,7 @@ async fn main() -> Result<()> {
             .await
         }
         Some(Commands::Pair { base_url, ttl_secs }) => cmd_pair(&home, base_url, ttl_secs),
-        Some(Commands::InstallHooks { agents, bin_path }) => {
-            cmd_install_hooks(&agents, bin_path)
-        }
+        Some(Commands::InstallHooks { agents, bin_path }) => cmd_install_hooks(&agents, bin_path),
         Some(Commands::UninstallHooks { agents }) => cmd_uninstall_hooks(&agents),
         Some(Commands::Mode { mode }) => cmd_mode(&home, mode).await,
         Some(Commands::Inbox) => cmd_inbox(&home).await,
@@ -356,11 +352,7 @@ async fn cmd_daemon(home: &Path) -> Result<()> {
     Ok(())
 }
 
-fn build_psn_bridge(
-    home: &Path,
-    config: &HubConfig,
-    store: Arc<Store>,
-) -> Option<Arc<PsnBridge>> {
+fn build_psn_bridge(home: &Path, config: &HubConfig, store: Arc<Store>) -> Option<Arc<PsnBridge>> {
     if !config.psn.enabled {
         return None;
     }
@@ -626,10 +618,7 @@ async fn cmd_psn_auth(
             days
         );
     } else {
-        println!(
-            "Reusing existing PSN token at {}.",
-            token_path.display()
-        );
+        println!("Reusing existing PSN token at {}.", token_path.display());
     }
 
     // Discover PlayStation groups for easy selection
@@ -663,11 +652,7 @@ async fn cmd_psn_auth(
             };
             println!("  [{}] {} — {} ({})", idx + 1, g.group_id, name, members);
         }
-        let default_hint = cfg
-            .psn
-            .group_id
-            .as_deref()
-            .unwrap_or(&groups[0].group_id);
+        let default_hint = cfg.psn.group_id.as_deref().unwrap_or(&groups[0].group_id);
         let choice = prompt_line(&format!(
             "Select group number or paste group_id [{}]: ",
             default_hint
@@ -767,7 +752,10 @@ async fn cmd_psn_auth(
     cfg.save(home)?;
 
     println!();
-    println!("Updated PSN configuration in {}:", HubConfig::config_path(home).display());
+    println!(
+        "Updated PSN configuration in {}:",
+        HubConfig::config_path(home).display()
+    );
     println!("  group_id       : {group_id}");
     println!("  main_online_id : {main_online_id}");
     println!(
@@ -847,7 +835,10 @@ fn cmd_pair(home: &Path, base_url_arg: Option<String>, ttl_secs: u64) -> Result<
         .build();
 
     println!("{rendered}");
-    println!("Pairing URL (single-use, expires in {}s):", ttl_secs.max(30));
+    println!(
+        "Pairing URL (single-use, expires in {}s):",
+        ttl_secs.max(30)
+    );
     println!("  {pair_url}");
     if base_url.starts_with("http://") {
         println!();
@@ -1034,7 +1025,11 @@ async fn check_status(resp: reqwest::Response, label: &str) -> Result<reqwest::R
     }
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
-    bail!("{label} failed with HTTP {}: {}", status.as_u16(), body.trim())
+    bail!(
+        "{label} failed with HTTP {}: {}",
+        status.as_u16(),
+        body.trim()
+    )
 }
 
 async fn cmd_mode(home: &Path, mode: RoutingMode) -> Result<()> {
@@ -1182,12 +1177,12 @@ fn cmd_service(home: &Path, action: ServiceAction) -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        let user_home = dirs::home_dir()
-            .ok_or_else(|| anyhow!("unable to determine user home directory"))?;
-        let plist_path = user_home
-            .join("Library")
-            .join("LaunchAgents")
-            .join(format!("{}.plist", ps_agent_hub::platform::macos::LAUNCHD_LABEL));
+        let user_home =
+            dirs::home_dir().ok_or_else(|| anyhow!("unable to determine user home directory"))?;
+        let plist_path = user_home.join("Library").join("LaunchAgents").join(format!(
+            "{}.plist",
+            ps_agent_hub::platform::macos::LAUNCHD_LABEL
+        ));
         let label = ps_agent_hub::platform::macos::LAUNCHD_LABEL;
         let domain = macos_gui_domain();
 
@@ -1234,7 +1229,10 @@ fn cmd_service(home: &Path, action: ServiceAction) -> Result<()> {
                     }
                 }
 
-                println!("Installed and loaded launchd agent: {}", plist_path.display());
+                println!(
+                    "Installed and loaded launchd agent: {}",
+                    plist_path.display()
+                );
                 Ok(())
             }
             ServiceAction::Uninstall => {
@@ -1247,7 +1245,10 @@ fn cmd_service(home: &Path, action: ServiceAction) -> Result<()> {
                         .output();
                     fs::remove_file(&plist_path)
                         .with_context(|| format!("failed to remove {}", plist_path.display()))?;
-                    println!("Unloaded and removed launchd agent: {}", plist_path.display());
+                    println!(
+                        "Unloaded and removed launchd agent: {}",
+                        plist_path.display()
+                    );
                 } else {
                     println!("launchd agent not installed ({}).", plist_path.display());
                 }
@@ -1255,7 +1256,15 @@ fn cmd_service(home: &Path, action: ServiceAction) -> Result<()> {
             }
             ServiceAction::Status => {
                 let installed = plist_path.exists();
-                println!("plist     : {} ({})", plist_path.display(), if installed { "installed" } else { "not installed" });
+                println!(
+                    "plist     : {} ({})",
+                    plist_path.display(),
+                    if installed {
+                        "installed"
+                    } else {
+                        "not installed"
+                    }
+                );
                 let service_target = format!("{domain}/{label}");
                 let out = Command::new("launchctl")
                     .args(["print", &service_target])
@@ -1285,8 +1294,8 @@ fn cmd_service(home: &Path, action: ServiceAction) -> Result<()> {
 
     #[cfg(not(target_os = "macos"))]
     {
-        let user_home = dirs::home_dir()
-            .ok_or_else(|| anyhow!("unable to determine user home directory"))?;
+        let user_home =
+            dirs::home_dir().ok_or_else(|| anyhow!("unable to determine user home directory"))?;
         let unit_path = user_home
             .join(".config")
             .join("systemd")

@@ -461,7 +461,11 @@ impl Hub {
             input.blocking.unwrap_or(true)
         };
 
-        let cmd_opt = input.command.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let cmd_opt = input
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let file_opt = input
             .file_path
             .as_deref()
@@ -471,8 +475,9 @@ impl Hub {
             (Some(cmd), Some(fp)) => classify_risk(input.kind, input.tool_name.as_deref(), cmd)
                 .max(classify_risk(input.kind, input.tool_name.as_deref(), fp)),
             (Some(cmd), None) => classify_risk(input.kind, input.tool_name.as_deref(), cmd),
-            (None, Some(fp)) => classify_risk(input.kind, input.tool_name.as_deref(), fp)
-                .max(classify_risk(input.kind, input.tool_name.as_deref(), &input.detail)),
+            (None, Some(fp)) => classify_risk(input.kind, input.tool_name.as_deref(), fp).max(
+                classify_risk(input.kind, input.tool_name.as_deref(), &input.detail),
+            ),
             (None, None) => classify_risk(input.kind, input.tool_name.as_deref(), &input.detail),
         };
         // Never allow an incoming event to downgrade a HIGH risk classification.
@@ -643,11 +648,8 @@ impl Hub {
             if let Some(psn) = self.psn.clone() {
                 let req_psn = req.clone();
                 tokio::spawn(async move {
-                    match tokio::time::timeout(
-                        DISPATCH_TIMEOUT,
-                        psn.send_decision_prompt(&req_psn),
-                    )
-                    .await
+                    match tokio::time::timeout(DISPATCH_TIMEOUT, psn.send_decision_prompt(&req_psn))
+                        .await
                     {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => {
