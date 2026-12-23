@@ -596,6 +596,10 @@ body {
   color: #ffffff;
 }
 
+.btn-approve.btn-confirm-high {
+  background: #b45309;
+}
+
 .btn-session {
   background: #0284c7;
   color: #ffffff;

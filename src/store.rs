@@ -10,6 +10,7 @@ use chrono::Utc;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
@@ -551,7 +552,7 @@ impl Store {
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO pairing_tokens (token, created_at, expires_at) VALUES (?1, ?2, ?3)",
-            params![token, now_ms, expires_at],
+            params![hash_token(&token), now_ms, expires_at],
         )
         .context("failed to insert pairing token")?;
         Ok(token)
@@ -579,7 +580,7 @@ impl Store {
         let deleted = tx
             .execute(
                 "DELETE FROM pairing_tokens WHERE token = ?1 AND expires_at > ?2",
-                params![token, now_ms],
+                params![hash_token(token), now_ms],
             )
             .context("failed to atomically consume pairing token")?;
 
@@ -593,7 +594,7 @@ impl Store {
         let session_expires_at = now_ms.saturating_add(session_ttl_ms);
         tx.execute(
             "INSERT INTO sessions (cookie, created_at, expires_at) VALUES (?1, ?2, ?3)",
-            params![cookie, now_ms, session_expires_at],
+            params![hash_token(&cookie), now_ms, session_expires_at],
         )
         .context("failed to insert session cookie")?;
 
@@ -611,7 +612,7 @@ impl Store {
         let valid: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM sessions WHERE cookie = ?1 AND expires_at > ?2 LIMIT 1",
-                params![cookie, now_ms],
+                params![hash_token(cookie), now_ms],
                 |row| row.get(0),
             )
             .optional()
@@ -689,6 +690,17 @@ fn generate_random_token() -> String {
     let mut buf = [0u8; 32];
     rand::rng().fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
+}
+
+/// Hex-encoded SHA-256 digest of a pairing token or session cookie.
+///
+/// Only this digest is persisted, so a leaked database cannot be replayed as a login. A plain
+/// (unsalted, fast) hash is sufficient because the inputs are 256-bit random values.
+fn hash_token(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn get_meta_tx(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<Option<String>> {
@@ -1230,6 +1242,52 @@ mod tests {
                 .is_none(),
             "expired pairing token must be rejected"
         );
+    }
+
+    #[test]
+    fn pairing_tokens_and_session_cookies_are_stored_only_as_sha256_hashes() {
+        // Known SHA-256 test vector for "abc".
+        assert_eq!(
+            hash_token("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let tmp = TempDir::new().expect("tempdir");
+        let store = Store::open(&tmp.path().join("hub.db")).expect("open store");
+        let stored = |sql: &str| -> String {
+            let conn = store.lock_conn().expect("lock conn");
+            conn.query_row(sql, [], |row| row.get(0))
+                .expect("read stored value")
+        };
+
+        let now = 1_700_000_000_000_i64;
+        let token = store
+            .create_pairing_token_at(300_000, now)
+            .expect("create pairing token");
+        let stored_token = stored("SELECT token FROM pairing_tokens");
+        assert_ne!(stored_token, token);
+        assert_eq!(stored_token, hash_token(&token));
+
+        // The stored digest itself must not work as a credential.
+        assert!(store
+            .consume_pairing_token_at(&stored_token, 86_400_000, now + 1)
+            .expect("consume digest")
+            .is_none());
+
+        let cookie = store
+            .consume_pairing_token_at(&token, 86_400_000, now + 2)
+            .expect("consume raw token")
+            .expect("raw token must still be accepted");
+        let stored_cookie = stored("SELECT cookie FROM sessions");
+        assert_ne!(stored_cookie, cookie);
+        assert_eq!(stored_cookie, hash_token(&cookie));
+
+        assert!(store
+            .validate_session_cookie_at(&cookie, now + 3)
+            .expect("validate raw cookie"));
+        assert!(!store
+            .validate_session_cookie_at(&stored_cookie, now + 3)
+            .expect("validate digest"));
     }
 
     #[test]

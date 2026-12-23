@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 const AUTH_FILE_NAME: &str = "auth.json";
 const PRESENCE_CACHE_TTL: Duration = Duration::from_secs(60);
+pub const PRESENCE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const TOKEN_WARNING_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const TOKEN_WARNING_COOLDOWN: Duration = Duration::from_secs(24 * 3600);
@@ -191,6 +192,7 @@ pub struct Hub {
     waiters: Mutex<HashMap<String, oneshot::Sender<DecisionResponse>>>,
     psn_notified_ids: Mutex<HashSet<String>>,
     presence_cache: Mutex<Option<CachedPresence>>,
+    presence_check_timeout: Duration,
     last_token_warning_at: Mutex<Option<Instant>>,
     event_tx: broadcast::Sender<HubEvent>,
 }
@@ -218,9 +220,15 @@ impl Hub {
             waiters: Mutex::new(HashMap::new()),
             psn_notified_ids: Mutex::new(HashSet::new()),
             presence_cache: Mutex::new(None),
+            presence_check_timeout: PRESENCE_CHECK_TIMEOUT,
             last_token_warning_at: Mutex::new(None),
             event_tx,
         })
+    }
+
+    pub fn with_presence_check_timeout(mut self, timeout: Duration) -> Self {
+        self.presence_check_timeout = timeout;
+        self
     }
 
     pub fn home_dir(&self) -> &Path {
@@ -421,8 +429,8 @@ impl Hub {
             _ => {}
         }
 
-        match psn.is_main_user_online().await {
-            Ok(online) => {
+        match tokio::time::timeout(self.presence_check_timeout, psn.is_main_user_online()).await {
+            Ok(Ok(online)) => {
                 if let Ok(mut cache) = self.presence_cache.lock() {
                     *cache = Some(CachedPresence {
                         online,
@@ -431,8 +439,15 @@ impl Hub {
                 }
                 online
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 warn!("PSN presence check failed (falling back to local): {err}");
+                false
+            }
+            Err(_) => {
+                warn!(
+                    "PSN presence check timed out after {:?} (falling back to local)",
+                    self.presence_check_timeout
+                );
                 false
             }
         }
@@ -671,10 +686,16 @@ impl Hub {
             resp.resolved_at = now_ms();
         }
 
-        // Never propagate AllowSession on a HIGH risk decision (neither in Store nor back to agent).
+        // Never propagate AllowSession on a HIGH risk decision or when scope_pattern is absent/empty
+        // (e.g. chained shell commands), preventing wildcard session grant privilege escalation.
         if resp.action == DecisionAction::AllowSession {
             if let Ok(Some(record)) = self.store.get_decision(id) {
-                if record.request.risk == RiskLevel::High {
+                let has_valid_scope = record
+                    .request
+                    .scope_pattern
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                if record.request.risk == RiskLevel::High || !has_valid_scope {
                     resp.action = DecisionAction::Allow;
                 }
             }
@@ -682,8 +703,15 @@ impl Hub {
 
         let outcome = self.store.resolve_decision(id, resp)?;
         if let ResolveOutcome::Resolved(ref req) = outcome {
-            // Only create session grant for non-HIGH risk requests.
-            if resp.action == DecisionAction::AllowSession && req.risk != RiskLevel::High {
+            // Only create session grant for non-HIGH risk requests with an explicit non-empty scope.
+            let has_valid_scope = req
+                .scope_pattern
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if resp.action == DecisionAction::AllowSession
+                && req.risk != RiskLevel::High
+                && has_valid_scope
+            {
                 if let Some(tool_name) = req.tool_name.clone() {
                     let grant = SessionGrant {
                         id: Uuid::new_v4().to_string(),
@@ -851,7 +879,7 @@ impl Hub {
         if should_notify {
             let title = "PSN Token Renewal Needed".to_string();
             let body = format!(
-                "PlayStation refresh token expires in {days_remaining} day(s). Run `ps-hub psn login` to renew."
+                "PlayStation refresh token expires in {days_remaining} day(s). Run `ps-hub psn-auth` to renew."
             );
             let _ = self.platform.notify_desktop(&title, &body);
             let payload = PushNotificationPayload {

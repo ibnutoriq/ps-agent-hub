@@ -24,8 +24,8 @@
       psnCooldown: "PSN Cooldown",
       psnAuthExpired: "PSN Auth Expired",
       psnError: "PSN Error",
-      tokenWarning: "PSN refresh token expires in {days}d. Run `ps-hub auth-psn` on your host.",
-      tokenExpiredWarning: "PSN authentication expired. Run `ps-hub auth-psn` on your host.",
+      tokenWarning: "PSN refresh token expires in {days}d. Run `ps-hub psn-auth` on your host.",
+      tokenExpiredWarning: "PSN authentication expired. Run `ps-hub psn-auth` on your host.",
       pendingTitle: "Pending Decisions",
       pendingEmpty: "No pending agent requests. You are all caught up.",
       grantsTitle: "Active Session Grants",
@@ -36,6 +36,7 @@
       copy: "Copy",
       copied: "Copied",
       approve: "Approve",
+      confirmHigh: "Confirm HIGH-Risk Approve",
       allowSession: "Allow Session",
       deny: "Deny",
       denyReasonPlaceholder: "Optional deny reason...",
@@ -80,8 +81,8 @@
       psnCooldown: "PSN Cooldown",
       psnAuthExpired: "Auth PSN Kedaluwarsa",
       psnError: "PSN Bermasalah",
-      tokenWarning: "Token PSN habis dalam {days} hari. Jalankan `ps-hub auth-psn` di host.",
-      tokenExpiredWarning: "Autentikasi PSN kedaluwarsa. Jalankan `ps-hub auth-psn` di host.",
+      tokenWarning: "Token PSN habis dalam {days} hari. Jalankan `ps-hub psn-auth` di host.",
+      tokenExpiredWarning: "Autentikasi PSN kedaluwarsa. Jalankan `ps-hub psn-auth` di host.",
       pendingTitle: "Keputusan Menunggu",
       pendingEmpty: "Tidak ada permintaan agen yang menunggu.",
       grantsTitle: "Izin Sesi Aktif",
@@ -92,6 +93,7 @@
       copy: "Salin",
       copied: "Tersalin",
       approve: "Setujui",
+      confirmHigh: "Konfirmasi Approve HIGH",
       allowSession: "Izinkan Sesi",
       deny: "Tolak",
       denyReasonPlaceholder: "Alasan penolakan (opsional)...",
@@ -115,6 +117,9 @@
       highRiskHint: "Risiko tinggi — hanya persetujuan satu kali.",
     },
   };
+
+  const HIGH_CONFIRM_GUARD_MS = 500;
+  const HIGH_CONFIRM_WINDOW_MS = 6000;
 
   const AGENT_LABELS = {
     claude: "Claude",
@@ -147,6 +152,8 @@
     pending: [],
     grants: [],
     recent: [],
+    // Unsent reply / deny-reason text keyed by decision id, kept across re-renders.
+    drafts: new Map(),
     focusedDecisionId: null,
     eventSource: null,
     reconnectTimer: null,
@@ -419,6 +426,41 @@
     return box;
   }
 
+  function bindDraft(input, decisionId) {
+    input.dataset.draftFor = decisionId;
+    input.value = state.drafts.get(decisionId) || "";
+    input.addEventListener("input", () => {
+      if (input.value) {
+        state.drafts.set(decisionId, input.value);
+      } else {
+        state.drafts.delete(decisionId);
+      }
+    });
+  }
+
+  // HIGH risk needs two deliberate taps, mirroring the `y!` guard on PlayStation. The second tap
+  // is ignored briefly so a double-tap cannot approve, and the button disarms when left alone.
+  function wireHighRiskApprove(btn, onConfirm) {
+    let armedAt = 0;
+    let disarmTimer = null;
+    btn.addEventListener("click", () => {
+      if (!armedAt) {
+        armedAt = Date.now();
+        btn.textContent = t("confirmHigh");
+        btn.classList.add("btn-confirm-high");
+        disarmTimer = setTimeout(() => {
+          armedAt = 0;
+          btn.textContent = t("approve");
+          btn.classList.remove("btn-confirm-high");
+        }, HIGH_CONFIRM_WINDOW_MS);
+        return;
+      }
+      if (Date.now() - armedAt < HIGH_CONFIRM_GUARD_MS) return;
+      clearTimeout(disarmTimer);
+      onConfirm();
+    });
+  }
+
   function buildDecisionCard(req) {
     const card = document.createElement("article");
     card.className = "card";
@@ -516,6 +558,7 @@
       reasonInput.type = "text";
       reasonInput.className = "text-input";
       reasonInput.placeholder = t("denyReasonPlaceholder");
+      bindDraft(reasonInput, req.id);
       denyRow.appendChild(reasonInput);
       card.appendChild(denyRow);
 
@@ -526,13 +569,19 @@
       approveBtn.type = "button";
       approveBtn.className = "btn btn-approve";
       approveBtn.textContent = t("approve");
-      approveBtn.addEventListener("click", () => {
+      const approve = () => {
         resolveDecision(req, { action: "allow", source: "iphone" }, card);
-      });
+      };
+      if (req.risk === "high") {
+        wireHighRiskApprove(approveBtn, approve);
+      } else {
+        approveBtn.addEventListener("click", approve);
+      }
       grid.appendChild(approveBtn);
 
-      // Allow Session MUST be hidden on HIGH risk decisions
-      if (req.risk !== "high") {
+      // Allow Session MUST be hidden on HIGH risk decisions, and when there is no scope to limit
+      // the grant to (e.g. chained shell commands)
+      if (req.risk !== "high" && String(req.scope_pattern || "").trim()) {
         const allowSessionBtn = document.createElement("button");
         allowSessionBtn.type = "button";
         allowSessionBtn.className = "btn btn-session";
@@ -603,6 +652,7 @@
       const textarea = document.createElement("textarea");
       textarea.className = "reply-textarea";
       textarea.placeholder = t("replyPlaceholder");
+      bindDraft(textarea, req.id);
       replyBox.appendChild(textarea);
 
       const grid = document.createElement("div");
@@ -654,6 +704,10 @@
   }
 
   function renderPending() {
+    for (const id of Array.from(state.drafts.keys())) {
+      if (!state.pending.some((item) => item.id === id)) state.drafts.delete(id);
+    }
+
     els.pendingCount.textContent = String(state.pending.length);
     if (state.pending.length === 0) {
       els.pendingList.replaceChildren();
@@ -666,7 +720,20 @@
     for (const req of state.pending) {
       frag.appendChild(buildDecisionCard(req));
     }
+
+    // Rebuilding the list drops focus, so put the caret back where the user was typing.
+    const active = document.activeElement;
+    const draftId = active && active.dataset ? active.dataset.draftFor : null;
+    const selection = draftId ? [active.selectionStart, active.selectionEnd] : null;
     els.pendingList.replaceChildren(frag);
+    if (draftId) {
+      for (const input of els.pendingList.querySelectorAll("[data-draft-for]")) {
+        if (input.dataset.draftFor === draftId) {
+          input.focus({ preventScroll: true });
+          input.setSelectionRange(selection[0], selection[1]);
+        }
+      }
+    }
   }
 
   function renderGrants() {

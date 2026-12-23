@@ -63,39 +63,97 @@ pub fn format_psn_prompt(req: &DecisionRequest, lang: Lang) -> String {
         project
     );
 
+    let has_valid_scope = req
+        .scope_pattern
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
     let footer = match req.kind {
-        DecisionKind::ToolApproval => match (lang, req.risk) {
-            (Lang::En, RiskLevel::High) => {
-                format!("Reply: y{} / n{} / d{}", req.short_id, req.short_id, req.short_id)
-            }
-            (Lang::En, _) => format!(
+        DecisionKind::ToolApproval => match (lang, req.risk, has_valid_scope) {
+            (Lang::En, RiskLevel::High, _) => format!(
+                "Reply: y!{} / n{} / d{} / i{}",
+                req.short_id, req.short_id, req.short_id, req.short_id
+            ),
+            (Lang::En, _, true) => format!(
                 "Reply: y{} / a{} / n{} / d{}",
                 req.short_id, req.short_id, req.short_id, req.short_id
             ),
-            (Lang::Id, RiskLevel::High) => {
-                format!("Balas: y{} / n{} / d{}", req.short_id, req.short_id, req.short_id)
-            }
-            (Lang::Id, _) => format!(
+            (Lang::En, _, false) => format!(
+                "Reply: y{} / n{} / d{} / i{}",
+                req.short_id, req.short_id, req.short_id, req.short_id
+            ),
+            (Lang::Id, RiskLevel::High, _) => format!(
+                "Balas: y!{} / n{} / d{} / i{}",
+                req.short_id, req.short_id, req.short_id, req.short_id
+            ),
+            (Lang::Id, _, true) => format!(
                 "Balas: y{} / a{} / n{} / d{}",
                 req.short_id, req.short_id, req.short_id, req.short_id
             ),
+            (Lang::Id, _, false) => format!(
+                "Balas: y{} / n{} / d{} / i{}",
+                req.short_id, req.short_id, req.short_id, req.short_id
+            ),
         },
-        DecisionKind::UserQuestion | DecisionKind::TurnStopQuestion => {
+        DecisionKind::UserQuestion => {
             if let Some(opts) = req.options.as_ref().filter(|o| !o.is_empty()) {
                 match lang {
-                    Lang::En => format!("Reply: #{} 1-{} or text", req.short_id, opts.len()),
-                    Lang::Id => format!("Balas: #{} 1-{} atau teks", req.short_id, opts.len()),
+                    Lang::En => format!(
+                        "Reply: #{} 1-{} / d{} / i{}",
+                        req.short_id,
+                        opts.len(),
+                        req.short_id,
+                        req.short_id
+                    ),
+                    Lang::Id => format!(
+                        "Balas: #{} 1-{} / d{} / i{}",
+                        req.short_id,
+                        opts.len(),
+                        req.short_id,
+                        req.short_id
+                    ),
                 }
             } else {
                 match lang {
-                    Lang::En => format!("Reply: #{} <text>", req.short_id),
-                    Lang::Id => format!("Balas: #{} <teks>", req.short_id),
+                    Lang::En => format!("Reply: d{} / i{} (mobile)", req.short_id, req.short_id),
+                    Lang::Id => format!("Balas: d{} / i{} (HP)", req.short_id, req.short_id),
+                }
+            }
+        }
+        DecisionKind::TurnStopQuestion => {
+            if let Some(opts) = req.options.as_ref().filter(|o| !o.is_empty()) {
+                match lang {
+                    Lang::En => format!(
+                        "Reply: #{} 1-{} / d{} / i{}",
+                        req.short_id,
+                        opts.len(),
+                        req.short_id,
+                        req.short_id
+                    ),
+                    Lang::Id => format!(
+                        "Balas: #{} 1-{} / d{} / i{}",
+                        req.short_id,
+                        opts.len(),
+                        req.short_id,
+                        req.short_id
+                    ),
+                }
+            } else {
+                match lang {
+                    Lang::En => format!(
+                        "Reply: y{} / n{} / d{} / i{}",
+                        req.short_id, req.short_id, req.short_id, req.short_id
+                    ),
+                    Lang::Id => format!(
+                        "Balas: y{} / n{} / d{} / i{}",
+                        req.short_id, req.short_id, req.short_id, req.short_id
+                    ),
                 }
             }
         }
         DecisionKind::TurnStopInfo => match lang {
-            Lang::En => format!("Info only (d{} for detail)", req.short_id),
-            Lang::Id => format!("Info saja (d{} utk detail)", req.short_id),
+            Lang::En => "Info only (details on mobile)".to_string(),
+            Lang::Id => "Info saja (rincian di HP)".to_string(),
         },
     };
 
@@ -695,11 +753,92 @@ mod tests {
         let en = format_psn_prompt(&req, Lang::En);
         assert!(en.chars().count() <= 240);
         assert!(en.contains("HIGH"));
-        assert!(!en.contains("a3") && !en.contains("a#"), "HIGH risk should not suggest allow-session: {en}");
+        assert!(
+            en.ends_with("Reply: y!3 / n3 / d3 / i3"),
+            "HIGH risk EN footer mismatch: {en}"
+        );
+        assert!(
+            !en.contains("a3") && !en.contains("a#"),
+            "HIGH risk should not suggest allow-session: {en}"
+        );
 
         let id = format_psn_prompt(&req, Lang::Id);
         assert!(id.chars().count() <= 240);
-        assert!(!id.contains("a3") && !id.contains("a#"), "HIGH risk should not suggest allow-session: {id}");
+        assert!(
+            id.ends_with("Balas: y!3 / n3 / d3 / i3"),
+            "HIGH risk ID footer mismatch: {id}"
+        );
+        assert!(
+            !id.contains("a3") && !id.contains("a#"),
+            "HIGH risk should not suggest allow-session: {id}"
+        );
+    }
+
+    #[test]
+    fn psn_prompt_footers_pin_every_decision_kind_and_language() {
+        let base = DecisionRequest {
+            id: "req-footer".to_string(),
+            short_id: 4,
+            agent: AgentKind::Claude,
+            kind: DecisionKind::ToolApproval,
+            session_id: "sess-1".to_string(),
+            project_name: "demo".to_string(),
+            tool_name: Some("Bash".to_string()),
+            scope_pattern: Some("npm test".to_string()),
+            summary: "Run: npm test".to_string(),
+            detail: "npm test".to_string(),
+            options: None,
+            risk: RiskLevel::Medium,
+            blocking: true,
+            created_at: 1_700_000_000_000,
+            expires_at: 1_700_000_540_000,
+            status: RequestStatus::Pending,
+        };
+
+        // 1. Scoped MEDIUM ToolApproval
+        assert!(format_psn_prompt(&base, Lang::En).ends_with("Reply: y4 / a4 / n4 / d4"));
+        assert!(format_psn_prompt(&base, Lang::Id).ends_with("Balas: y4 / a4 / n4 / d4"));
+
+        // 2. Unscoped MEDIUM ToolApproval omits `a4`
+        let mut unscoped = base.clone();
+        unscoped.scope_pattern = None;
+        assert!(format_psn_prompt(&unscoped, Lang::En).ends_with("Reply: y4 / n4 / d4 / i4"));
+        assert!(format_psn_prompt(&unscoped, Lang::Id).ends_with("Balas: y4 / n4 / d4 / i4"));
+
+        // 3. UserQuestion with options
+        let mut uq_opts = base.clone();
+        uq_opts.kind = DecisionKind::UserQuestion;
+        uq_opts.options = Some(vec!["A".into(), "B".into(), "C".into(), "D".into(), "E".into()]);
+        assert!(format_psn_prompt(&uq_opts, Lang::En).ends_with("Reply: #4 1-5 / d4 / i4"));
+        assert!(format_psn_prompt(&uq_opts, Lang::Id).ends_with("Balas: #4 1-5 / d4 / i4"));
+
+        // 4. UserQuestion without options
+        let mut uq_free = base.clone();
+        uq_free.kind = DecisionKind::UserQuestion;
+        uq_free.options = None;
+        assert!(format_psn_prompt(&uq_free, Lang::En).ends_with("Reply: d4 / i4 (mobile)"));
+        assert!(format_psn_prompt(&uq_free, Lang::Id).ends_with("Balas: d4 / i4 (HP)"));
+
+        // 5. TurnStopQuestion with options
+        let mut tsq_opts = base.clone();
+        tsq_opts.kind = DecisionKind::TurnStopQuestion;
+        tsq_opts.options = Some(vec!["Ship".into(), "Wait".into()]);
+        assert!(format_psn_prompt(&tsq_opts, Lang::En).ends_with("Reply: #4 1-2 / d4 / i4"));
+        assert!(format_psn_prompt(&tsq_opts, Lang::Id).ends_with("Balas: #4 1-2 / d4 / i4"));
+
+        // 6. TurnStopQuestion without options (yes/no)
+        let mut tsq_yn = base.clone();
+        tsq_yn.kind = DecisionKind::TurnStopQuestion;
+        tsq_yn.options = None;
+        assert!(format_psn_prompt(&tsq_yn, Lang::En).ends_with("Reply: y4 / n4 / d4 / i4"));
+        assert!(format_psn_prompt(&tsq_yn, Lang::Id).ends_with("Balas: y4 / n4 / d4 / i4"));
+
+        // 7. TurnStopInfo
+        let mut info = base.clone();
+        info.kind = DecisionKind::TurnStopInfo;
+        info.blocking = false;
+        assert!(format_psn_prompt(&info, Lang::En).ends_with("Info only (details on mobile)"));
+        assert!(format_psn_prompt(&info, Lang::Id).ends_with("Info saja (rincian di HP)"));
     }
 
     #[test]

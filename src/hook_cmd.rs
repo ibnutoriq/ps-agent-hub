@@ -10,7 +10,8 @@ use std::time::Duration;
 use tracing::warn;
 use url::Url;
 
-pub const FAST_PATH_TIMEOUT: Duration = Duration::from_millis(300);
+pub const FAST_PATH_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
+pub const FAST_PATH_TIMEOUT: Duration = Duration::from_secs(6);
 pub const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(560);
 pub const FAIL_CLOSED_REASON: &str =
     "PS Hub unreachable / approval timed out — blocked for safety";
@@ -66,7 +67,7 @@ pub async fn run_hook(
         }
     };
 
-    // Fast-path routing check (300ms timeout)
+    // Fast-path routing check (300ms connect timeout, 6s request timeout for live PSN presence check)
     match check_should_intercept(&client, base_url, hook_token).await {
         FastPathResult::LocalPassThrough => {
             return handle_local_pass_through(
@@ -290,7 +291,7 @@ fn build_http_client(base_url: &str) -> Result<reqwest::Client, reqwest::Error> 
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
         .is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"));
 
-    let mut builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder().connect_timeout(FAST_PATH_CONNECT_TIMEOUT);
     if is_loopback {
         builder = builder.no_proxy();
     }

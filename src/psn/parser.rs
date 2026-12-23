@@ -27,7 +27,7 @@ pub enum PsnCommand {
 ///
 /// Supported formats (case-insensitive, surrounding whitespace ignored):
 /// - Single-token commands (target oldest pending):
-///   `y`, `ya`, `ok`, `y!`, `a`, `n`, `no`, `1`..`4`, `d`, `i`, `s`
+///   `y`, `ya`, `ok`, `y!`, `a`, `n`, `no`, `1`..`9`, `d`, `i`, `s`
 /// - Prefixed commands (target specific `#short_id`):
 ///   `2 y`, `2 y!`, `1 n`, `#2 y`, `#2 y!`, `#3 2`, `2 a`, `2 d`, `2 i`
 /// - Compact suffixed commands (matching prompt hints):
@@ -84,6 +84,11 @@ fn parse_action_for_target(token: &str, target: Option<u32>) -> Option<PsnComman
         "2" => Some(PsnCommand::Option { target, choice: 2 }),
         "3" => Some(PsnCommand::Option { target, choice: 3 }),
         "4" => Some(PsnCommand::Option { target, choice: 4 }),
+        "5" => Some(PsnCommand::Option { target, choice: 5 }),
+        "6" => Some(PsnCommand::Option { target, choice: 6 }),
+        "7" => Some(PsnCommand::Option { target, choice: 7 }),
+        "8" => Some(PsnCommand::Option { target, choice: 8 }),
+        "9" => Some(PsnCommand::Option { target, choice: 9 }),
         "d" => Some(PsnCommand::Detail { target }),
         "i" => Some(PsnCommand::HandoffPhone { target }),
         _ => None,
@@ -206,11 +211,18 @@ mod tests {
             parse_psn_reply("NO"),
             Some(PsnCommand::Deny { target: None })
         );
-        for choice in 1..=4 {
+        for choice in 1..=9 {
             assert_eq!(
                 parse_psn_reply(&choice.to_string()),
                 Some(PsnCommand::Option {
                     target: None,
+                    choice
+                })
+            );
+            assert_eq!(
+                parse_psn_reply(&format!("#3 {choice}")),
+                Some(PsnCommand::Option {
+                    target: Some(3),
                     choice
                 })
             );
@@ -314,14 +326,14 @@ mod tests {
             "yes please",
             "ok bro",
             "0",
-            "5",
+            "10",
             "123",
             "0 y",
             "#0 n",
             "y0",
             "2 s",
             "2 hello",
-            "2 5",
+            "2 10",
             "y 2 extra",
         ] {
             assert_eq!(

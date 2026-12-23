@@ -144,10 +144,11 @@ pub fn uninstall_hooks(
 
 fn format_hook_command(bin_path: &Path, agent: AgentKind, event: &str) -> String {
     let bin_raw = bin_path.to_string_lossy();
-    let bin_formatted = if bin_raw
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '$' | '`' | '\\' | ';'))
-    {
+    // Quote unless every character is known to be shell-safe (allowlist, not a metachar blocklist).
+    let needs_quoting = bin_raw.chars().any(|c| {
+        !c.is_ascii_alphanumeric() && !matches!(c, '/' | '.' | '_' | '-' | '+' | ':')
+    });
+    let bin_formatted = if needs_quoting {
         format!("'{}'", bin_raw.replace('\'', "'\\''"))
     } else {
         bin_raw.into_owned()
@@ -558,4 +559,45 @@ fn uninstall_antigravity(path: &Path) -> Result<HookInstallOutcome> {
     }
 
     write_json_with_backup(AgentKind::Antigravity, path, existed, &original, &doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command_for(path: &str) -> String {
+        format_hook_command(Path::new(path), AgentKind::Claude, "Stop")
+    }
+
+    #[test]
+    fn hook_command_quotes_every_path_outside_the_safe_allowlist() {
+        const SUFFIX: &str = " hook --agent claude --event Stop";
+
+        for plain in ["/usr/local/bin/ps-hub", "/opt/a_b/v1.2+c:d/ps-hub"] {
+            assert_eq!(command_for(plain), format!("{plain}{SUFFIX}"));
+        }
+
+        for special in [
+            "/Users/me/bin (test)/ps-hub",
+            "/opt/a&b/ps-hub",
+            "/opt/(test)/ps-hub",
+            "/opt/a|b/ps-hub",
+            "/opt/a*b?/ps-hub",
+            "/opt/~x#y/ps-hub",
+            "/opt/a<b>/ps-hub",
+            "/opt/$HOME/ps-hub",
+        ] {
+            let cmd = command_for(special);
+            assert_eq!(cmd, format!("'{special}'{SUFFIX}"));
+            assert!(
+                command_is_managed(&cmd),
+                "quoted command must stay recognizable for uninstall: {cmd}"
+            );
+        }
+
+        assert_eq!(
+            command_for("/opt/it's/ps-hub"),
+            format!("'/opt/it'\\''s/ps-hub'{SUFFIX}")
+        );
+    }
 }

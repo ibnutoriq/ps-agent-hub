@@ -549,7 +549,7 @@ fn cmd_init(home: &Path, lang: Option<Lang>, bind: Option<String>) -> Result<()>
     println!("  mode   : {}", cfg.mode);
     println!("  lang   : {}", cfg.lang);
     println!();
-    println!("Expose HTTPS privately for iPhone PWA + Web Push with Tailscale Serve:");
+    println!("Expose HTTPS privately for the mobile (iOS & Android) PWA + Web Push with Tailscale Serve:");
     println!("  tailscale serve --bg http://{}", cfg.bind_addr);
     println!();
     println!("Next steps:");
@@ -852,7 +852,7 @@ fn cmd_pair(home: &Path, base_url_arg: Option<String>, ttl_secs: u64) -> Result<
     if base_url.starts_with("http://") {
         println!();
         println!(
-            "Tip: For iPhone Safari PWA & Web Push, pass your HTTPS Tailscale Serve URL:"
+            "Tip: For the mobile (iOS & Android) PWA & Web Push, pass your HTTPS Tailscale Serve URL:"
         );
         println!("  ps-hub pair --base-url https://<your-machine>.tail*.ts.net");
     }

@@ -358,6 +358,15 @@ fn classify_command_words(raw_args: &[&str], has_redirect: bool, depth: usize) -
         return RiskLevel::Medium;
     }
 
+    // `find ... -exec <cmd>` runs an arbitrary nested command: inspect each one.
+    if cmd == "find"
+        && find_exec_commands(rest)
+            .into_iter()
+            .any(|inner| classify_command_words(inner, false, depth + 1) == RiskLevel::High)
+    {
+        return RiskLevel::High;
+    }
+
     // Destructive commands.
     if is_high_risk_command(&cmd, rest) {
         return RiskLevel::High;
@@ -369,6 +378,32 @@ fn classify_command_words(raw_args: &[&str], has_redirect: bool, depth: usize) -
     }
 
     RiskLevel::Medium
+}
+
+/// Extract the nested command of every `-exec` / `-execdir` / `-ok` / `-okdir` action in `find`
+/// arguments. A command ends at `;`, or at a `+` directly following `{}`.
+fn find_exec_commands<'a>(args: &'a [&'a str]) -> Vec<&'a [&'a str]> {
+    let mut commands = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if !matches!(args[i], "-exec" | "-execdir" | "-ok" | "-okdir") {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut end = start;
+        while end < args.len()
+            && args[end] != ";"
+            && !(args[end] == "+" && end > start && args[end - 1] == "{}")
+        {
+            end += 1;
+        }
+        if start < end {
+            commands.push(&args[start..end]);
+        }
+        i = end + 1;
+    }
+    commands
 }
 
 fn skip_wrapper_flags<'a>(args: &'a [&'a str], value_flags: &[&str]) -> &'a [&'a str] {
@@ -435,10 +470,14 @@ fn is_high_risk_command(cmd: &str, args: &[&str]) -> bool {
         "kubectl" => args.first() == Some(&"delete"),
         "wrangler" => matches!(args.first(), Some(&"delete" | &"deploy" | &"publish")),
         "fly" | "flyctl" => matches!(args.first(), Some(&"deploy" | &"destroy")),
-        "vercel" => args.iter().any(|a| {
-            let lower = a.to_ascii_lowercase();
-            lower == "--prod" || lower == "--target=production"
-        }),
+        "vercel" => {
+            args.iter().any(|a| {
+                a.eq_ignore_ascii_case("--prod") || a.eq_ignore_ascii_case("--target=production")
+            }) || args.windows(2).any(|pair| {
+                pair[0].eq_ignore_ascii_case("--target")
+                    && pair[1].eq_ignore_ascii_case("production")
+            })
+        }
         "netlify" => {
             args.first() == Some(&"deploy")
                 && args.iter().any(|a| a.eq_ignore_ascii_case("--prod"))
@@ -1103,6 +1142,45 @@ mod tests {
     }
 
     #[test]
+    fn classify_find_exec_by_nested_command() {
+        let high = [
+            "find . -exec rm -rf {} +",
+            r"find . -name '*.log' -exec rm -rf {} \;",
+            "find . -type d -exec rm -rf {} ';'",
+            r"find . -execdir sudo chown root {} \;",
+            r"find . -ok rm -rf {} \;",
+            r"find . -okdir rm -rf {} \;",
+            r#"find . -exec sh -c "rm -rf build" \;"#,
+            // A harmless first action must not hide a destructive second one.
+            r"find . -exec grep -l foo {} \; -exec rm -rf {} +",
+        ];
+        for cmd in high {
+            assert_eq!(
+                classify_risk(DecisionKind::ToolApproval, Some("Bash"), cmd),
+                RiskLevel::High,
+                "expected HIGH for nested destructive command: {cmd}"
+            );
+        }
+
+        for cmd in ["find . -exec grep -l foo {} +", r"find . -exec wc -l {} \;"] {
+            assert_eq!(
+                classify_risk(DecisionKind::ToolApproval, Some("Bash"), cmd),
+                RiskLevel::Medium,
+                "expected MEDIUM for benign nested command: {cmd}"
+            );
+        }
+
+        assert_eq!(
+            classify_risk(
+                DecisionKind::ToolApproval,
+                Some("Bash"),
+                "vercel --target preview"
+            ),
+            RiskLevel::Medium
+        );
+    }
+
+    #[test]
     fn classify_high_risk_production_deploy_commands() {
         let cases = [
             "wrangler deploy",
@@ -1111,6 +1189,9 @@ mod tests {
             "flyctl deploy --app my-app",
             "vercel --prod",
             "vercel deploy --prod",
+            "vercel deploy --target=production",
+            "vercel --target production",
+            "vercel deploy --target production --yes",
             "npm run deploy:prod",
             "pnpm run deploy:production",
             "yarn deploy-prod",

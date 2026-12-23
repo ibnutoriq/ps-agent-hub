@@ -2,8 +2,10 @@ use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
 use ps_agent_hub::config::{HubConfig, PsnConfig};
+use ps_agent_hub::hook_cmd::{run_hook, FAST_PATH_TIMEOUT};
 use ps_agent_hub::hub::{
     Hub, HubEvent, IncomingHookEvent, InterceptDecision, ShouldInterceptResponse,
+    PRESENCE_CHECK_TIMEOUT,
 };
 use ps_agent_hub::model::{
     AgentKind, DecisionAction, DecisionKind, DecisionResponse, Lang, RequestStatus, ResponseSource,
@@ -71,6 +73,7 @@ impl PlatformHost for MockPlatform {
 struct MockPsnTransport {
     online: AtomicBool,
     presence_calls: AtomicUsize,
+    presence_delay: Mutex<Duration>,
     get_calls: AtomicUsize,
     fail_send: AtomicBool,
     send_delay: Mutex<Duration>,
@@ -84,6 +87,7 @@ impl MockPsnTransport {
         Self {
             online: AtomicBool::new(online),
             presence_calls: AtomicUsize::new(0),
+            presence_delay: Mutex::new(Duration::ZERO),
             get_calls: AtomicUsize::new(0),
             fail_send: AtomicBool::new(false),
             send_delay: Mutex::new(Duration::ZERO),
@@ -99,6 +103,10 @@ impl MockPsnTransport {
 
     fn set_fail_send(&self, fail: bool) {
         self.fail_send.store(fail, Ordering::SeqCst);
+    }
+
+    fn set_presence_delay(&self, delay: Duration) {
+        *self.presence_delay.lock().unwrap() = delay;
     }
 
     fn set_send_delay(&self, delay: Duration) {
@@ -126,6 +134,10 @@ impl PsnTransport for MockPsnTransport {
         _allowed_platforms: &[String],
     ) -> PsnResult<bool> {
         self.presence_calls.fetch_add(1, Ordering::SeqCst);
+        let delay = *self.presence_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         Ok(self.online.load(Ordering::SeqCst))
     }
 
@@ -228,6 +240,16 @@ impl TestHarness {
         ps_online: bool,
         poll: PsnPollConfig,
     ) -> Self {
+        Self::with_options(mode, idle_secs, ps_online, poll, PRESENCE_CHECK_TIMEOUT)
+    }
+
+    fn with_options(
+        mode: RoutingMode,
+        idle_secs: u64,
+        ps_online: bool,
+        poll: PsnPollConfig,
+        presence_timeout: Duration,
+    ) -> Self {
         let tmp = TempDir::new().expect("create tempdir");
         let home = tmp.path().to_path_buf();
         let store = Arc::new(Store::open(&home.join("hub.db")).expect("open store"));
@@ -277,7 +299,8 @@ impl TestHarness {
                 Some(psn_bridge),
                 push,
             )
-            .expect("create hub"),
+            .expect("create hub")
+            .with_presence_check_timeout(presence_timeout),
         );
 
         Self {
@@ -1960,6 +1983,14 @@ async fn embedded_pwa_assets_served_with_correct_mime() {
         css_ct.starts_with("text/css"),
         "expected text/css, got {css_ct}"
     );
+    assert_eq!(
+        css_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache"),
+        "stale CSS must not survive a ps-hub upgrade"
+    );
     let css_body = to_bytes(css_resp.into_body(), usize::MAX).await.unwrap();
     assert!(!css_body.is_empty());
 
@@ -1985,6 +2016,14 @@ async fn embedded_pwa_assets_served_with_correct_mime() {
     assert!(
         js_ct.starts_with("application/javascript"),
         "expected application/javascript, got {js_ct}"
+    );
+    assert_eq!(
+        js_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache"),
+        "stale JS must not survive a ps-hub upgrade"
     );
     let js_body = String::from_utf8(
         to_bytes(js_resp.into_body(), usize::MAX)
@@ -2030,4 +2069,232 @@ async fn embedded_pwa_assets_served_with_correct_mime() {
     )
     .unwrap();
     assert!(icon_body.contains("<svg"));
+}
+
+fn bash_event(id: &str, session_id: &str, command: &str) -> IncomingHookEvent {
+    IncomingHookEvent {
+        id: Some(id.to_string()),
+        agent: AgentKind::Claude,
+        kind: DecisionKind::ToolApproval,
+        session_id: session_id.to_string(),
+        project_name: "app".to_string(),
+        tool_name: Some("Bash".to_string()),
+        command: Some(command.to_string()),
+        file_path: None,
+        scope_pattern: None,
+        summary: None,
+        detail: command.to_string(),
+        options: None,
+        risk: None,
+        blocking: Some(true),
+        ttl_ms: Some(15_000),
+    }
+}
+
+/// Read SSE chunks until `needle` appears, returning everything read so far.
+async fn read_sse_until<S, B, E>(stream: &mut S, needle: &str) -> String
+where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Debug,
+{
+    use futures_util::StreamExt;
+
+    let mut seen = String::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !seen.contains(needle) {
+            let chunk = stream.next().await.expect("SSE ended").expect("SSE chunk");
+            seen.push_str(&String::from_utf8_lossy(chunk.as_ref()));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {needle:?} in SSE stream"));
+    seen
+}
+
+#[tokio::test]
+async fn psn_http_error_keeps_state_and_sse_serializable() {
+    let h = TestHarness::new(RoutingMode::Ps, 30, true);
+    let cookie = h.pair_mobile_cookie().await;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let _handles = h.hub.spawn_background_tasks(shutdown_rx);
+
+    let get = |uri: &str| {
+        h.router().oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+
+    let mut live = get("/v1/events")
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
+    read_sse_until(&mut live, "event: snapshot").await;
+
+    h.psn_transport.set_fail_send(true);
+    let hub = h.hub.clone();
+    let hook_task =
+        tokio::spawn(async move { hub.submit_and_wait(bash_event("dec-err", "s", "npm test")).await });
+
+    // The live stream reports the error instead of dying on serialization.
+    let frames = read_sse_until(&mut live, "503 PSN unavailable").await;
+    assert!(frames.contains("event: psn_health_changed"), "got: {frames}");
+    assert!(frames.contains(r#""state":"error""#), "got: {frames}");
+
+    // GET /v1/state still answers with a structured error.
+    let resp = get("/v1/state").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let state = response_json(resp).await;
+    assert_eq!(state["psn_health"]["state"], "error");
+    assert!(state["psn_health"]["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("503 PSN unavailable")));
+
+    // A client connecting while PSN is down still gets a valid snapshot.
+    let mut fresh = get("/v1/events")
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
+    let snapshot = read_sse_until(&mut fresh, "503 PSN unavailable").await;
+    assert!(snapshot.contains("event: snapshot"), "got: {snapshot}");
+
+    hook_task.abort();
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn allow_session_on_chained_command_creates_no_wildcard_grant() {
+    let h = TestHarness::new(RoutingMode::Iphone, 30, false);
+    let mut events = h.hub.subscribe_events();
+
+    let hub = h.hub.clone();
+    let chained = tokio::spawn(async move {
+        hub.submit_and_wait(bash_event("dec-chain", "sess-chain", "npm test && echo ok"))
+            .await
+            .unwrap()
+    });
+    let created = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let HubEvent::DecisionCreated { request } = created else {
+        panic!("expected DecisionCreated, got {created:?}");
+    };
+    assert_eq!(request.risk, RiskLevel::Medium);
+    assert_eq!(request.scope_pattern, None);
+
+    let mut resp = DecisionResponse {
+        request_id: "dec-chain".to_string(),
+        action: DecisionAction::AllowSession,
+        selected_option: None,
+        text: None,
+        source: ResponseSource::Iphone,
+        resolved_at: 0,
+    };
+    h.hub.resolve("dec-chain", &mut resp).await.unwrap();
+    assert_eq!(resp.action, DecisionAction::Allow);
+    assert_eq!(chained.await.unwrap().action, DecisionAction::Allow);
+    assert!(h.hub.list_grants().unwrap().is_empty());
+
+    // An unrelated command in the same session must still ask.
+    let hub = h.hub.clone();
+    let push = tokio::spawn(async move {
+        hub.submit_and_wait(bash_event("dec-push", "sess-chain", "git push origin main"))
+            .await
+    });
+    let asked = wait_for_condition(Duration::from_secs(2), || {
+        matches!(events.try_recv(), Ok(HubEvent::DecisionCreated { request }) if request.id == "dec-push")
+    })
+    .await;
+    assert!(asked, "git push must create a new pending decision");
+    assert!(!push.is_finished(), "git push must not be auto-approved");
+    push.abort();
+}
+
+#[tokio::test]
+async fn slow_presence_check_still_routes_hook_to_playstation_in_auto_mode() {
+    // The hook must outwait the hub's own presence timeout, or `auto` mode silently breaks.
+    assert!(FAST_PATH_TIMEOUT > PRESENCE_CHECK_TIMEOUT);
+
+    let h = TestHarness::new(RoutingMode::Auto, 60, true);
+    h.psn_transport.set_presence_delay(Duration::from_millis(500));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let app = h.router();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let hub = h.hub.clone();
+    let mut events = hub.subscribe_events();
+    let resolver = tokio::spawn(async move {
+        loop {
+            if let HubEvent::DecisionCreated { request } = events.recv().await.unwrap() {
+                let mut resp = DecisionResponse {
+                    request_id: request.id.clone(),
+                    action: DecisionAction::Allow,
+                    selected_option: None,
+                    text: None,
+                    source: ResponseSource::PlayStation,
+                    resolved_at: 0,
+                };
+                hub.resolve(&request.id, &mut resp).await.unwrap();
+                return;
+            }
+        }
+    });
+
+    let stdin = json!({
+        "session_id": "slow-presence",
+        "cwd": "/tmp/demo",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test" }
+    })
+    .to_string();
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_hook(
+            AgentKind::Claude,
+            "PermissionRequest",
+            &stdin,
+            &base_url,
+            h.hub.hook_token(),
+            None,
+            h.platform.as_ref(),
+        ),
+    )
+    .await
+    .expect("hook must finish");
+    server.abort();
+
+    // Falling back to the local prompt would produce empty stdout instead.
+    let stdout: Value = serde_json::from_str(out.stdout.as_deref().unwrap_or("null")).unwrap();
+    assert_eq!(
+        stdout["hookSpecificOutput"]["decision"]["behavior"], "allow",
+        "hook fell back to local instead of waiting for presence: {out:?}"
+    );
+    resolver.await.unwrap();
+}
+
+#[tokio::test]
+async fn stalled_presence_check_falls_back_to_local() {
+    let h = TestHarness::with_options(
+        RoutingMode::Auto,
+        60,
+        true,
+        PsnPollConfig::default(),
+        Duration::from_millis(50),
+    );
+    h.psn_transport.set_presence_delay(Duration::from_secs(30));
+
+    let decision = tokio::time::timeout(Duration::from_secs(2), h.hub.should_intercept())
+        .await
+        .expect("a stalled PSN server must not hang the hook");
+    assert!(matches!(decision, InterceptDecision::LocalPassThrough));
 }

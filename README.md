@@ -31,7 +31,7 @@
   - **iOS / iPadOS 16.4+**: Add to Home Screen in Safari for native Web Push notifications.
   - **Android**: Chrome, Firefox, or Edge PWA install with native Web Push notifications.
   - **Desktop**: Any modern browser on your tailnet.
-- Includes one-tap **Approve / Session Allow / Deny / Local**, **HIGH-risk confirmation modal**, full **diff & command inspection**, free-text replies for agent questions, and active **session grant management**.
+- Includes one-tap **Approve / Session Allow / Deny / Local**, **two-step confirmation for HIGH-risk approvals**, full **diff & command inspection**, free-text replies for agent questions, and active **session grant management**.
 
 ---
 
@@ -163,8 +163,8 @@ Note your Tailscale HTTPS URL (e.g., `https://<machine>.tail1234.ts.net`).
 ps-hub service install
 ```
 
-- On **macOS**, installs and loads a `launchd` LaunchAgent (`~/Library/LaunchAgents/dev.ps-agent-hub.daemon.plist`).
-- On **Linux**, installs a `systemd` user unit (`~/.config/systemd/user/ps-agent-hub.service`).
+- On **macOS**, installs and loads a `launchd` LaunchAgent (`~/Library/LaunchAgents/io.psagenthub.daemon.plist`).
+- On **Linux**, writes a `systemd` user unit (`~/.config/systemd/user/ps-agent-hub.service`) and prints the `systemctl --user` command that enables and starts it; run that command yourself.
 - You can also run the daemon in the foreground during testing with `ps-hub daemon`.
 
 ### 6. Pair Your Mobile / Desktop PWA
@@ -275,7 +275,7 @@ Verify how each agent behaves under its default safety mode (`native-preserving`
 | Agent | Hook Event | Default Safety Mode | When Desk Active / Daemon Down |
 | :--- | :--- | :--- | :--- |
 | **Claude Code** | `PermissionRequest`, `PreToolUse`, `Stop` | `native-preserving` | Exits `0` silently → Claude's native terminal prompt handles approval |
-| **Google Antigravity** | `PreToolUse`, `Stop` | `native-preserving` | Exits `0` silently → Antigravity's native UI handles approval |
+| **Google Antigravity** | `PreToolUse`, `Stop` | `native-preserving` | `PreToolUse` outputs `{"decision":"ask"}` (exit `0`) → Antigravity's native UI handles approval; `Stop` exits `0` silently |
 | **OpenAI Codex CLI** | `PreToolUse` | `delegated-gatekeeper` | Prompts locally when at desk; **fails closed (blocks)** if daemon is unreachable or times out |
 | **Gemini CLI** | `BeforeTool` | `delegated-gatekeeper` | Prompts locally when at desk; **fails closed (exit 2)** if daemon is unreachable or times out |
 
@@ -295,7 +295,7 @@ echo "exit=$?"
 
 Then start the daemon, switch to `ps-hub mode ps` (or `iphone`), trigger a real tool call in each agent, and verify:
 - Low/medium commands approve with `y` (PlayStation) or one tap (PWA).
-- High-risk commands reject plain `y` on PlayStation and require `y!` or PWA confirmation.
+- High-risk commands reject plain `y` on PlayStation and require `y!`, or a second confirming tap in the PWA.
 - Resolving on one device immediately clears the other.
 
 ---

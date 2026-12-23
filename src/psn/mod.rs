@@ -115,7 +115,7 @@ pub enum PsnHealth {
     Disabled,
     Cooldown { until_ms: i64 },
     AuthExpired,
-    Error(String),
+    Error { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,7 +243,30 @@ impl PsnBridge {
         self.health
             .read()
             .map(|g| g.clone())
-            .unwrap_or(PsnHealth::Error("health lock poisoned".to_string()))
+            .unwrap_or_else(|_| PsnHealth::Error {
+                message: "health lock poisoned".to_string(),
+            })
+    }
+
+    fn reset_cooldown_if_matching(&self, expected_until_ms: i64) {
+        let changed = match self.health.write() {
+            Ok(mut guard) => {
+                if *guard == (PsnHealth::Cooldown { until_ms: expected_until_ms }) {
+                    *guard = PsnHealth::Healthy;
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+
+        if changed {
+            let _ = self
+                .event_tx
+                .send(PsnBridgeEvent::HealthChanged(PsnHealth::Healthy));
+            self.wake_notify.notify_one();
+        }
     }
 
     pub fn set_health(&self, next: PsnHealth) {
@@ -350,7 +373,7 @@ impl PsnBridge {
 
         let messages = match messages {
             Ok(msgs) => {
-                if matches!(self.health(), PsnHealth::Error(_)) {
+                if matches!(self.health(), PsnHealth::Error { .. }) {
                     self.set_health(PsnHealth::Healthy);
                 }
                 msgs
@@ -426,7 +449,7 @@ impl PsnBridge {
                         let sleep_dur = Duration::from_millis(remaining_ms as u64);
                         tokio::select! {
                             _ = tokio::time::sleep(sleep_dur) => {
-                                self.set_health(PsnHealth::Healthy);
+                                self.reset_cooldown_if_matching(until_ms);
                             }
                             res = shutdown_rx.changed() => {
                                 if res.is_err() || *shutdown_rx.borrow() {
@@ -435,11 +458,11 @@ impl PsnBridge {
                             }
                         }
                     } else {
-                        self.set_health(PsnHealth::Healthy);
+                        self.reset_cooldown_if_matching(until_ms);
                     }
                     continue;
                 }
-                PsnHealth::Healthy | PsnHealth::Error(_) => {}
+                PsnHealth::Healthy | PsnHealth::Error { .. } => {}
             }
 
             let pending_empty = match self.store.list_pending() {
@@ -544,7 +567,7 @@ impl PsnBridge {
     fn is_authorized_sender(&self, sender: &str) -> bool {
         let expected = self.config.main_online_id.trim();
         if expected.is_empty() {
-            return true;
+            return false;
         }
         sender.trim().eq_ignore_ascii_case(expected)
     }
@@ -552,7 +575,7 @@ impl PsnBridge {
     fn record_transport_outcome<T>(&self, res: &PsnResult<T>) {
         match res {
             Ok(_) => {
-                if matches!(self.health(), PsnHealth::Error(_)) {
+                if matches!(self.health(), PsnHealth::Error { .. }) {
                     self.set_health(PsnHealth::Healthy);
                 }
             }
@@ -575,7 +598,9 @@ impl PsnBridge {
                 self.set_health(PsnHealth::AuthExpired);
             }
             PsnError::Http(msg) => {
-                self.set_health(PsnHealth::Error(msg.clone()));
+                self.set_health(PsnHealth::Error {
+                    message: msg.clone(),
+                });
             }
         }
     }
@@ -747,12 +772,22 @@ impl PsnBridge {
     async fn resolve_and_ack(
         &self,
         req: &DecisionRequest,
-        resp: DecisionResponse,
+        mut resp: DecisionResponse,
         record_session_grant: bool,
     ) -> bool {
+        let has_valid_scope = req
+            .scope_pattern
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let allow_grant = record_session_grant && req.risk != RiskLevel::High && has_valid_scope;
+
+        if resp.action == DecisionAction::AllowSession && !allow_grant {
+            resp.action = DecisionAction::Allow;
+        }
+
         match self.store.resolve_decision(&req.id, &resp) {
             Ok(ResolveOutcome::Resolved(_)) => {
-                if record_session_grant && req.risk != RiskLevel::High {
+                if allow_grant {
                     if let Some(tool_name) = req.tool_name.clone() {
                         let grant = SessionGrant {
                             id: Uuid::new_v4().to_string(),
@@ -1120,6 +1155,22 @@ mod tests {
         handle.await.unwrap();
     }
 
+    async fn wait_until<F>(timeout: Duration, mut cond: F) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cond() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     #[tokio::test]
     async fn psn_429_or_auth_error_enters_cooldown_without_panic() {
         let transport = Arc::new(MockPsnTransport::new());
@@ -1128,7 +1179,7 @@ mod tests {
             .create_decision(make_decision(RiskLevel::Medium))
             .unwrap();
 
-        transport.push_poll_result(Err(PsnError::RateLimited(Duration::from_millis(80))));
+        transport.push_poll_result(Err(PsnError::RateLimited(Duration::from_millis(60))));
         transport.push_poll_result(Err(PsnError::AuthExpired));
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1138,16 +1189,24 @@ mod tests {
         });
 
         bridge.notify_new_decision();
-        tokio::time::sleep(Duration::from_millis(45)).await;
         assert!(
-            matches!(bridge.health(), PsnHealth::Cooldown { .. }),
+            wait_until(Duration::from_millis(500), || {
+                matches!(bridge.health(), PsnHealth::Cooldown { .. })
+            })
+            .await,
             "expected Cooldown after 429, got {:?}",
             bridge.health()
         );
 
         // Wait for cooldown to expire and next poll to hit AuthExpired.
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(bridge.health(), PsnHealth::AuthExpired);
+        assert!(
+            wait_until(Duration::from_millis(500), || {
+                bridge.health() == PsnHealth::AuthExpired
+            })
+            .await,
+            "expected AuthExpired after cooldown, got {:?}",
+            bridge.health()
+        );
 
         // While AuthExpired, polling must pause without terminating the task.
         let count_at_auth_expired = transport.get_call_count();
@@ -1157,6 +1216,95 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cooldown_cas_does_not_overwrite_concurrent_health_transition() {
+        let transport = Arc::new(MockPsnTransport::new());
+        let (_tmp, store, bridge) = test_bridge(Arc::clone(&transport), fast_poll_config());
+        let _req = store
+            .create_decision(make_decision(RiskLevel::Medium))
+            .unwrap();
+
+        let until_ms = now_ms() + 80;
+        bridge.set_health(PsnHealth::Cooldown { until_ms });
+
+        // Concurrently transition to AuthExpired before cooldown expires.
+        bridge.set_health(PsnHealth::AuthExpired);
+        // Stale cooldown reset must NOT overwrite AuthExpired back to Healthy.
+        bridge.reset_cooldown_if_matching(until_ms);
+        assert_eq!(bridge.health(), PsnHealth::AuthExpired);
+
+        // Newer cooldown must NOT be cleared by an older cooldown's until_ms.
+        let newer_until = until_ms + 5_000;
+        bridge.set_health(PsnHealth::Cooldown {
+            until_ms: newer_until,
+        });
+        bridge.reset_cooldown_if_matching(until_ms);
+        assert_eq!(
+            bridge.health(),
+            PsnHealth::Cooldown {
+                until_ms: newer_until
+            }
+        );
+
+        // Exact matching until_ms resets cleanly to Healthy.
+        bridge.reset_cooldown_if_matching(newer_until);
+        assert_eq!(bridge.health(), PsnHealth::Healthy);
+    }
+
+    #[tokio::test]
+    async fn empty_main_online_id_fails_closed_and_unscoped_allow_session_downgrades() {
+        // 1. Empty main_online_id must reject all senders (fail closed).
+        let transport = Arc::new(MockPsnTransport::new());
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(&tmp.path().join("hub.db")).unwrap());
+        let cfg = PsnBridgeConfig {
+            group_id: "grp-test".to_string(),
+            main_online_id: "   ".to_string(),
+            bot_online_id: None,
+            platforms: vec!["PS5".to_string()],
+            lang: Lang::En,
+            poll: fast_poll_config(),
+        };
+        let empty_id_bridge = Arc::new(PsnBridge::new(
+            Arc::clone(&transport) as Arc<dyn PsnTransport>,
+            Arc::clone(&store),
+            cfg,
+        ));
+        let req = store
+            .create_decision(make_decision(RiskLevel::Medium))
+            .unwrap();
+        let now = Utc::now().timestamp_millis();
+        transport.push_poll_result(Ok(vec![PsnMessage {
+            id: "any-1".to_string(),
+            sender_online_id: "anyone".to_string(),
+            body: "y".to_string(),
+            created_at_ms: now + 10,
+        }]));
+        assert_eq!(empty_id_bridge.poll_once().await.unwrap(), 0);
+        assert_eq!(
+            store.get_decision(&req.id).unwrap().unwrap().request.status,
+            RequestStatus::Pending
+        );
+
+        // 2. AllowSession (`a`) on unscoped decision downgrades to Allow and creates NO grant.
+        let transport2 = Arc::new(MockPsnTransport::new());
+        let (_tmp2, store2, bridge2) = test_bridge(Arc::clone(&transport2), fast_poll_config());
+        let mut unscoped = make_decision(RiskLevel::Medium);
+        unscoped.scope_pattern = None;
+        let req2 = store2.create_decision(unscoped).unwrap();
+        transport2.push_poll_result(Ok(vec![PsnMessage {
+            id: "a-unscoped".to_string(),
+            sender_online_id: "main_player".to_string(),
+            body: "a".to_string(),
+            created_at_ms: now + 20,
+        }]));
+        assert_eq!(bridge2.poll_once().await.unwrap(), 1);
+        let resolved = store2.get_decision(&req2.id).unwrap().unwrap();
+        assert_eq!(resolved.request.status, RequestStatus::Resolved);
+        assert_eq!(resolved.response.unwrap().action, DecisionAction::Allow);
+        assert!(store2.list_grants().unwrap().is_empty());
     }
 
     #[test]

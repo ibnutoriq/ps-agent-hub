@@ -256,11 +256,19 @@ async fn sw_asset_handler() -> Response {
 }
 
 async fn css_asset_handler() -> Response {
-    serve_embedded_asset("app.css", "text/css; charset=utf-8", &[])
+    serve_embedded_asset(
+        "app.css",
+        "text/css; charset=utf-8",
+        &[("cache-control", "no-cache")],
+    )
 }
 
 async fn js_asset_handler() -> Response {
-    serve_embedded_asset("app.js", "application/javascript; charset=utf-8", &[])
+    serve_embedded_asset(
+        "app.js",
+        "application/javascript; charset=utf-8",
+        &[("cache-control", "no-cache")],
+    )
 }
 
 async fn icon_asset_handler() -> Response {
