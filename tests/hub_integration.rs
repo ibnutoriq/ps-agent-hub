@@ -1,0 +1,1446 @@
+use async_trait::async_trait;
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Method, Request, StatusCode};
+use ps_agent_hub::config::{HubConfig, PsnConfig};
+use ps_agent_hub::hub::{
+    Hub, HubEvent, IncomingHookEvent, InterceptDecision, ShouldInterceptResponse,
+};
+use ps_agent_hub::model::{
+    AgentKind, DecisionAction, DecisionKind, DecisionResponse, Lang, RequestStatus, ResponseSource,
+    RiskLevel, RoutingMode, SessionGrant,
+};
+use ps_agent_hub::platform::PlatformHost;
+use ps_agent_hub::psn::{
+    PsnBridge, PsnBridgeConfig, PsnBridgeEvent, PsnError, PsnMessage, PsnPollConfig, PsnResult,
+    PsnTransport,
+};
+use ps_agent_hub::push::{
+    PushDispatcher, PushNotificationPayload, PushSendError, PushUrgency, WebPushService,
+};
+use ps_agent_hub::server::{build_router, HOOK_TOKEN_HEADER};
+use ps_agent_hub::store::{PushSubscriptionRecord, Store};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+struct MockPlatform {
+    idle_secs: AtomicU64,
+    notifications: Mutex<Vec<(String, String)>>,
+}
+
+impl MockPlatform {
+    fn new(idle_secs: u64) -> Self {
+        Self {
+            idle_secs: AtomicU64::new(idle_secs),
+            notifications: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_idle(&self, secs: u64) {
+        self.idle_secs.store(secs, Ordering::SeqCst);
+    }
+}
+
+impl PlatformHost for MockPlatform {
+    fn hid_idle_seconds(&self) -> anyhow::Result<u64> {
+        Ok(self.idle_secs.load(Ordering::SeqCst))
+    }
+
+    fn confirm_local(&self, _title: &str, _message: &str, _risk: RiskLevel) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    fn notify_desktop(&self, title: &str, body: &str) -> anyhow::Result<()> {
+        self.notifications
+            .lock()
+            .unwrap()
+            .push((title.to_string(), body.to_string()));
+        Ok(())
+    }
+
+    fn render_service_manifest(&self, _bin_path: &Path, _home_dir: &Path) -> String {
+        String::new()
+    }
+}
+
+struct MockPsnTransport {
+    online: AtomicBool,
+    presence_calls: AtomicUsize,
+    fail_send: AtomicBool,
+    sent_messages: Mutex<Vec<String>>,
+    incoming: Mutex<VecDeque<PsnResult<Vec<PsnMessage>>>>,
+    days_remaining: Mutex<Option<i64>>,
+}
+
+impl MockPsnTransport {
+    fn new(online: bool) -> Self {
+        Self {
+            online: AtomicBool::new(online),
+            presence_calls: AtomicUsize::new(0),
+            fail_send: AtomicBool::new(false),
+            sent_messages: Mutex::new(Vec::new()),
+            incoming: Mutex::new(VecDeque::new()),
+            days_remaining: Mutex::new(Some(30)),
+        }
+    }
+
+    fn set_online(&self, online: bool) {
+        self.online.store(online, Ordering::SeqCst);
+    }
+
+    fn set_fail_send(&self, fail: bool) {
+        self.fail_send.store(fail, Ordering::SeqCst);
+    }
+
+    fn sent(&self) -> Vec<String> {
+        self.sent_messages.lock().unwrap().clone()
+    }
+
+    fn presence_calls(&self) -> usize {
+        self.presence_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl PsnTransport for MockPsnTransport {
+    async fn is_user_online_on_playstation(
+        &self,
+        _online_id: &str,
+        _allowed_platforms: &[String],
+    ) -> PsnResult<bool> {
+        self.presence_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.online.load(Ordering::SeqCst))
+    }
+
+    async fn send_group_message(&self, _group_id: &str, body: &str) -> PsnResult<()> {
+        if self.fail_send.load(Ordering::SeqCst) {
+            return Err(PsnError::Http("503 PSN unavailable".to_string()));
+        }
+        self.sent_messages.lock().unwrap().push(body.to_string());
+        Ok(())
+    }
+
+    async fn get_group_messages(
+        &self,
+        _group_id: &str,
+        _limit: usize,
+    ) -> PsnResult<Vec<PsnMessage>> {
+        if let Some(next) = self.incoming.lock().unwrap().pop_front() {
+            return next;
+        }
+        Ok(Vec::new())
+    }
+
+    fn refresh_token_days_remaining(&self) -> Option<i64> {
+        *self.days_remaining.lock().unwrap()
+    }
+}
+
+struct MockPushDispatcher {
+    sent: Mutex<Vec<(String, PushNotificationPayload, PushUrgency)>>,
+    expire_endpoints: Mutex<Vec<String>>,
+}
+
+impl MockPushDispatcher {
+    fn new() -> Self {
+        Self {
+            sent: Mutex::new(Vec::new()),
+            expire_endpoints: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn expire_endpoint(&self, endpoint: &str) {
+        self.expire_endpoints
+            .lock()
+            .unwrap()
+            .push(endpoint.to_string());
+    }
+
+    fn sent(&self) -> Vec<(String, PushNotificationPayload, PushUrgency)> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl PushDispatcher for MockPushDispatcher {
+    async fn send(
+        &self,
+        sub: &PushSubscriptionRecord,
+        payload: &PushNotificationPayload,
+        urgency: PushUrgency,
+    ) -> Result<(), PushSendError> {
+        if self
+            .expire_endpoints
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e == &sub.endpoint)
+        {
+            return Err(PushSendError::Expired);
+        }
+        self.sent
+            .lock()
+            .unwrap()
+            .push((sub.endpoint.clone(), payload.clone(), urgency));
+        Ok(())
+    }
+}
+
+struct TestHarness {
+    _tmp: TempDir,
+    home: std::path::PathBuf,
+    hub: Arc<Hub>,
+    platform: Arc<MockPlatform>,
+    psn_transport: Arc<MockPsnTransport>,
+    push_dispatcher: Arc<MockPushDispatcher>,
+}
+
+impl TestHarness {
+    fn new(mode: RoutingMode, idle_secs: u64, ps_online: bool) -> Self {
+        let tmp = TempDir::new().expect("create tempdir");
+        let home = tmp.path().to_path_buf();
+        let store = Arc::new(Store::open(&home.join("hub.db")).expect("open store"));
+        let platform = Arc::new(MockPlatform::new(idle_secs));
+        let psn_transport = Arc::new(MockPsnTransport::new(ps_online));
+        let push_dispatcher = Arc::new(MockPushDispatcher::new());
+
+        let config = HubConfig {
+            mode,
+            idle_threshold_secs: 20,
+            hook_expiry_secs: 30,
+            lang: Lang::En,
+            psn: PsnConfig {
+                enabled: true,
+                main_online_id: Some("player_main".to_string()),
+                bot_online_id: Some("player_bot".to_string()),
+                group_id: Some("grp-1".to_string()),
+                platforms: vec!["PS5".to_string(), "PS4".to_string()],
+            },
+            ..HubConfig::default()
+        };
+
+        let psn_bridge = Arc::new(PsnBridge::new(
+            psn_transport.clone(),
+            store.clone(),
+            PsnBridgeConfig {
+                group_id: "grp-1".to_string(),
+                main_online_id: "player_main".to_string(),
+                bot_online_id: Some("player_bot".to_string()),
+                platforms: vec!["PS5".to_string(), "PS4".to_string()],
+                lang: Lang::En,
+                poll: PsnPollConfig::default(),
+            },
+        ));
+
+        let push = Arc::new(
+            WebPushService::with_dispatcher(&home, store.clone(), push_dispatcher.clone())
+                .expect("init push service"),
+        );
+
+        let hub = Arc::new(
+            Hub::new(
+                home.clone(),
+                config,
+                store,
+                platform.clone(),
+                Some(psn_bridge),
+                push,
+            )
+            .expect("create hub"),
+        );
+
+        Self {
+            _tmp: tmp,
+            home,
+            hub,
+            platform,
+            psn_transport,
+            push_dispatcher,
+        }
+    }
+
+    fn router(&self) -> axum::Router {
+        build_router(self.hub.clone())
+    }
+
+    async fn pair_mobile_cookie(&self) -> String {
+        let token = self
+            .hub
+            .create_pairing_token(60_000)
+            .expect("create pairing token");
+        let resp = self
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/pair/consume")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "token": token }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let set_cookie = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("Set-Cookie header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("ps_hub_session="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+        assert!(set_cookie.contains("Path=/"));
+
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // Single-use: second consume of same token must fail with 401
+        let replay = self
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/pair/consume")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "token": token }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+
+        cookie_pair
+    }
+}
+
+async fn response_json(resp: axum::response::Response) -> Value {
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn auto_mode_routing_matrix() {
+    // 1. Auto + Mac idle 5s + PS online -> LocalPassThrough (and 0 PSN presence calls!)
+    let h = TestHarness::new(RoutingMode::Auto, 5, true);
+    assert_eq!(
+        h.hub.should_intercept().await,
+        InterceptDecision::LocalPassThrough
+    );
+    assert_eq!(
+        h.psn_transport.presence_calls(),
+        0,
+        "must not query PSN when Mac is active"
+    );
+
+    // 2. Auto + Mac idle 25s + PS offline -> LocalPassThrough
+    h.platform.set_idle(25);
+    h.psn_transport.set_online(false);
+    assert_eq!(
+        h.hub.should_intercept().await,
+        InterceptDecision::LocalPassThrough
+    );
+    assert_eq!(h.psn_transport.presence_calls(), 1);
+
+    // Second call within 60s uses presence cache (still 1 call)
+    assert_eq!(
+        h.hub.should_intercept().await,
+        InterceptDecision::LocalPassThrough
+    );
+    assert_eq!(h.psn_transport.presence_calls(), 1);
+
+    // 3. Auto + Mac idle 25s + PS online -> Remote { send_psn: true, send_push: true }
+    let h_online = TestHarness::new(RoutingMode::Auto, 25, true);
+    assert_eq!(
+        h_online.hub.should_intercept().await,
+        InterceptDecision::Remote {
+            send_psn: true,
+            send_push: true
+        }
+    );
+    assert_eq!(h_online.psn_transport.presence_calls(), 1);
+    // Cached on second check
+    assert_eq!(
+        h_online.hub.should_intercept().await,
+        InterceptDecision::Remote {
+            send_psn: true,
+            send_push: true
+        }
+    );
+    assert_eq!(h_online.psn_transport.presence_calls(), 1);
+
+    // Verify via HTTP /v1/hook/should-intercept as well
+    let http_resp = h_online
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/hook/should-intercept")
+                .header(HOOK_TOKEN_HEADER, h_online.hub.hook_token())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(http_resp.status(), StatusCode::OK);
+    let body: ShouldInterceptResponse =
+        serde_json::from_value(response_json(http_resp).await).unwrap();
+    assert!(body.intercept);
+    assert!(body.send_psn);
+    assert!(body.send_push);
+
+    // 4. RoutingMode::Ps -> always Remote { send_psn: true, send_push: true }
+    h.hub.set_mode(RoutingMode::Ps).unwrap();
+    h.platform.set_idle(0);
+    h.psn_transport.set_online(false);
+    assert_eq!(
+        h.hub.should_intercept().await,
+        InterceptDecision::Remote {
+            send_psn: true,
+            send_push: true
+        }
+    );
+
+    // 5. RoutingMode::Iphone -> Remote { send_psn: false, send_push: true }
+    h.hub.set_mode(RoutingMode::Iphone).unwrap();
+    assert_eq!(
+        h.hub.should_intercept().await,
+        InterceptDecision::Remote {
+            send_psn: false,
+            send_push: true
+        }
+    );
+
+    // 6. RoutingMode::Off -> LocalPassThrough
+    h.hub.set_mode(RoutingMode::Off).unwrap();
+    assert_eq!(
+        h.hub.should_intercept().await,
+        InterceptDecision::LocalPassThrough
+    );
+}
+
+#[tokio::test]
+async fn long_poll_wakes_immediately_on_resolve_and_syncs_psn() {
+    let h = TestHarness::new(RoutingMode::Ps, 30, true);
+    let cookie = h.pair_mobile_cookie().await;
+    let mut sse_rx = h.hub.subscribe_events();
+
+    let router_for_hook = h.router();
+    let hook_token = h.hub.hook_token().to_string();
+
+    let hook_task = tokio::spawn(async move {
+        let payload = IncomingHookEvent {
+            id: Some("dec-long-poll-1".to_string()),
+            agent: AgentKind::Claude,
+            kind: DecisionKind::ToolApproval,
+            session_id: "sess-1".to_string(),
+            project_name: "demo-app".to_string(),
+            tool_name: Some("Bash".to_string()),
+            command: Some("npm test".to_string()),
+            file_path: None,
+            scope_pattern: None,
+            summary: Some("Run: npm test".to_string()),
+            detail: "npm test".to_string(),
+            options: None,
+            risk: Some(RiskLevel::Medium),
+            blocking: Some(true),
+            ttl_ms: Some(30_000),
+        };
+
+        let resp = router_for_hook
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/hook/decisions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(HOOK_TOKEN_HEADER, hook_token)
+                    .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let parsed: DecisionResponse = serde_json::from_value(response_json(resp).await).unwrap();
+        parsed
+    });
+
+    // Wait for SSE DecisionCreated event
+    let created = tokio::time::timeout(Duration::from_secs(3), sse_rx.recv())
+        .await
+        .expect("timed out waiting for DecisionCreated")
+        .expect("sse recv");
+    let request_id = match created {
+        HubEvent::DecisionCreated { request } => {
+            assert_eq!(request.id, "dec-long-poll-1");
+            assert_eq!(request.short_id, 1);
+            request.id
+        }
+        other => panic!("expected DecisionCreated, got {other:?}"),
+    };
+
+    // Resolve via mobile cookie endpoint
+    let resolve_resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/decisions/{request_id}/resolve"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "action": "allow",
+                        "source": "iphone"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolve_resp.status(), StatusCode::OK);
+
+    // Hook long-poll wakes immediately with Allow
+    let hook_decision = tokio::time::timeout(Duration::from_secs(2), hook_task)
+        .await
+        .expect("hook did not wake up immediately")
+        .expect("hook task panicked");
+    assert_eq!(hook_decision.action, DecisionAction::Allow);
+    assert_eq!(hook_decision.source, ResponseSource::Iphone);
+
+    // SSE emits DecisionResolved
+    let resolved_evt = tokio::time::timeout(Duration::from_secs(2), sse_rx.recv())
+        .await
+        .expect("timed out waiting for DecisionResolved")
+        .expect("sse recv");
+    match resolved_evt {
+        HubEvent::DecisionResolved {
+            request_id: evt_id,
+            response,
+        } => {
+            assert_eq!(evt_id, "dec-long-poll-1");
+            assert_eq!(response.action, DecisionAction::Allow);
+            assert_eq!(response.source, ResponseSource::Iphone);
+        }
+        other => panic!("expected DecisionResolved, got {other:?}"),
+    }
+
+    // MockPsnTransport received initial prompt AND [OK #1 ...] confirmation
+    let sent = h.psn_transport.sent();
+    assert!(
+        sent.iter().any(|m| m.contains("[#1 Claude MED]")),
+        "expected PSN prompt, got: {sent:?}"
+    );
+    assert!(
+        sent.iter().any(|m| m.starts_with("[OK #1")),
+        "expected PSN sync confirmation '[OK #1 ...]', got: {sent:?}"
+    );
+
+    // Second resolve on same decision returns 409 Conflict
+    let conflict = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/decisions/{request_id}/resolve"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "action": "deny" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn session_grant_auto_allows_medium_but_blocks_high_in_hub() {
+    let h = TestHarness::new(RoutingMode::Iphone, 30, false);
+    let cookie = h.pair_mobile_cookie().await;
+    let mut sse_rx = h.hub.subscribe_events();
+
+    // 1. Submit Medium risk decision and resolve with AllowSession
+    let hub_clone = h.hub.clone();
+    let first_task = tokio::spawn(async move {
+        hub_clone
+            .submit_and_wait(IncomingHookEvent {
+                id: Some("dec-grant-1".to_string()),
+                agent: AgentKind::Claude,
+                kind: DecisionKind::ToolApproval,
+                session_id: "sess-grant".to_string(),
+                project_name: "app".to_string(),
+                tool_name: Some("Bash".to_string()),
+                command: Some("npm test".to_string()),
+                file_path: None,
+                scope_pattern: Some("npm test".to_string()),
+                summary: Some("Run: npm test".to_string()),
+                detail: "npm test".to_string(),
+                options: None,
+                risk: Some(RiskLevel::Medium),
+                blocking: Some(true),
+                ttl_ms: Some(10_000),
+            })
+            .await
+            .unwrap()
+    });
+
+    // Wait for created event
+    let _ = tokio::time::timeout(Duration::from_secs(2), sse_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let resolve_resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/decisions/dec-grant-1/resolve")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "action": "allow_session",
+                        "source": "iphone"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolve_resp.status(), StatusCode::OK);
+    let first_res = first_task.await.unwrap();
+    assert_eq!(first_res.action, DecisionAction::AllowSession);
+
+    // Confirm grant is listed via GET /v1/grants
+    let grants_resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/grants")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grants_resp.status(), StatusCode::OK);
+    let grants_json = response_json(grants_resp).await;
+    let grants = grants_json["grants"].as_array().unwrap();
+    assert_eq!(grants.len(), 1);
+    let grant_id = grants[0]["id"].as_str().unwrap().to_string();
+
+    // 2. Second matching Medium request auto-allows immediately via SessionGrant
+    let auto_allowed = tokio::time::timeout(
+        Duration::from_secs(1),
+        h.hub.submit_and_wait(IncomingHookEvent {
+            id: Some("dec-grant-2".to_string()),
+            agent: AgentKind::Claude,
+            kind: DecisionKind::ToolApproval,
+            session_id: "sess-grant".to_string(),
+            project_name: "app".to_string(),
+            tool_name: Some("Bash".to_string()),
+            command: Some("npm test -- --watch".to_string()),
+            file_path: None,
+            scope_pattern: Some("npm test".to_string()),
+            summary: Some("Run: npm test -- --watch".to_string()),
+            detail: "npm test -- --watch".to_string(),
+            options: None,
+            risk: Some(RiskLevel::Medium),
+            blocking: Some(true),
+            ttl_ms: Some(10_000),
+        }),
+    )
+    .await
+    .expect("medium grant must return immediately")
+    .unwrap();
+    assert_eq!(auto_allowed.action, DecisionAction::Allow);
+    assert_eq!(auto_allowed.source, ResponseSource::SessionGrant);
+    assert!(
+        h.hub.store().list_pending().unwrap().is_empty(),
+        "auto-allowed request must not be queued"
+    );
+
+    // Also add a wildcard (scope_pattern = None) grant for Bash in the same session
+    h.hub
+        .store()
+        .add_session_grant(SessionGrant {
+            id: "wildcard-bash".to_string(),
+            agent: AgentKind::Claude,
+            session_id: "sess-grant".to_string(),
+            tool_name: "Bash".to_string(),
+            scope_pattern: None,
+            created_at: 1_700_000_000_000,
+        })
+        .unwrap();
+
+    // 3. HIGH risk request MUST bypass session grant and block in queue (Review Focus #3)
+    let hub_high = h.hub.clone();
+    let high_task = tokio::spawn(async move {
+        hub_high
+            .submit_and_wait(IncomingHookEvent {
+                id: Some("dec-high-1".to_string()),
+                agent: AgentKind::Claude,
+                kind: DecisionKind::ToolApproval,
+                session_id: "sess-grant".to_string(),
+                project_name: "app".to_string(),
+                tool_name: Some("Bash".to_string()),
+                command: Some("rm -rf /tmp/prod".to_string()),
+                file_path: None,
+                scope_pattern: None,
+                summary: Some("Run: rm -rf /tmp/prod".to_string()),
+                detail: "rm -rf /tmp/prod".to_string(),
+                options: None,
+                // Even if caller mistakenly passes Medium, classifier upgrades to High!
+                risk: Some(RiskLevel::Medium),
+                blocking: Some(true),
+                ttl_ms: Some(10_000),
+            })
+            .await
+            .unwrap()
+    });
+
+    // Wait briefly and confirm HIGH decision is queued as PENDING (not auto-allowed!)
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let pending = h.hub.store().list_pending().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, "dec-high-1");
+    assert_eq!(pending[0].risk, RiskLevel::High);
+    assert_eq!(pending[0].status, RequestStatus::Pending);
+
+    // Explicitly deny the HIGH decision so task finishes cleanly
+    h.hub
+        .resolve(
+            "dec-high-1",
+            DecisionResponse {
+                request_id: "dec-high-1".to_string(),
+                action: DecisionAction::Deny,
+                selected_option: None,
+                text: None,
+                source: ResponseSource::Iphone,
+                resolved_at: chrono::Utc::now().timestamp_millis(),
+            },
+        )
+        .await
+        .unwrap();
+    let high_res = high_task.await.unwrap();
+    assert_eq!(high_res.action, DecisionAction::Deny);
+
+    // 4. DELETE /v1/grants/{id} revokes grant
+    let del_resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/v1/grants/{grant_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn turn_stop_info_is_non_blocking() {
+    let h = TestHarness::new(RoutingMode::Ps, 30, true);
+    h.hub
+        .store()
+        .save_push_subscription(&PushSubscriptionRecord {
+            endpoint: "https://push.example/sub1".to_string(),
+            p256dh: "p256dh-key".to_string(),
+            auth: "auth-key".to_string(),
+            user_agent: Some("iOS Safari".to_string()),
+            created_at: 1_700_000_000_000,
+        })
+        .unwrap();
+
+    let mut sse_rx = h.hub.subscribe_events();
+
+    let payload = IncomingHookEvent {
+        id: Some("info-1".to_string()),
+        agent: AgentKind::Codex,
+        kind: DecisionKind::TurnStopInfo,
+        session_id: "sess-info".to_string(),
+        project_name: "demo".to_string(),
+        tool_name: None,
+        command: None,
+        file_path: None,
+        scope_pattern: None,
+        summary: Some("Build succeeded and all tests pass".to_string()),
+        detail: "18/18 tests passed".to_string(),
+        options: None,
+        risk: None,
+        blocking: Some(false),
+        ttl_ms: Some(30_000),
+    };
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(1),
+        h.router().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/hook/decisions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HOOK_TOKEN_HEADER, h.hub.hook_token())
+                .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("turn_stop_info must return immediately")
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let decision_resp: DecisionResponse = serde_json::from_value(response_json(resp).await).unwrap();
+    assert_eq!(decision_resp.action, DecisionAction::Continue);
+
+    // Must not sit in PENDING queue
+    assert!(h.hub.store().list_pending().unwrap().is_empty());
+
+    // SSE + PSN + Push all received notification
+    let evt = tokio::time::timeout(Duration::from_secs(1), sse_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(evt, HubEvent::DecisionCreated { .. }));
+    assert_eq!(h.psn_transport.sent().len(), 1);
+    assert_eq!(h.push_dispatcher.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn unauthenticated_requests_rejected_with_401() {
+    let h = TestHarness::new(RoutingMode::Auto, 0, false);
+
+    // Health is unauthenticated
+    let health = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    assert_eq!(response_json(health).await, json!({ "ok": true }));
+
+    // All protected endpoints must reject unauthenticated requests with 401
+    let cases = vec![
+        (Method::GET, "/v1/state", None),
+        (Method::GET, "/v1/events", None),
+        (
+            Method::POST,
+            "/v1/decisions/x/resolve",
+            Some(json!({"action": "allow"}).to_string()),
+        ),
+        (
+            Method::POST,
+            "/v1/mode",
+            Some(json!({"mode": "ps"}).to_string()),
+        ),
+        (Method::GET, "/v1/grants", None),
+        (Method::DELETE, "/v1/grants/x", None),
+        (Method::GET, "/v1/push/vapid-key", None),
+        (
+            Method::POST,
+            "/v1/push/subscribe",
+            Some(
+                json!({
+                    "endpoint": "https://push.example/x",
+                    "p256dh": "k",
+                    "auth": "a"
+                })
+                .to_string(),
+            ),
+        ),
+        (Method::POST, "/v1/hook/should-intercept", None),
+        (
+            Method::POST,
+            "/v1/hook/decisions",
+            Some(
+                json!({
+                    "agent": "claude",
+                    "kind": "tool_approval",
+                    "session_id": "s",
+                    "project_name": "p",
+                    "detail": "ls"
+                })
+                .to_string(),
+            ),
+        ),
+    ];
+
+    for (method, uri, body) in cases {
+        let mut builder = Request::builder().method(method.clone()).uri(uri);
+        let req_body = if let Some(b) = body {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(b)
+        } else {
+            Body::empty()
+        };
+        let resp = h.router().oneshot(builder.body(req_body).unwrap()).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "expected 401 for {method} {uri}"
+        );
+    }
+
+    // Mobile session cookie must NOT be accepted on hook endpoints
+    let cookie = h.pair_mobile_cookie().await;
+    let hook_with_cookie = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/hook/should-intercept")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hook_with_cookie.status(), StatusCode::UNAUTHORIZED);
+
+    // Mac CLI Bearer <hook_token> IS accepted on user endpoints (/v1/state, /v1/mode)
+    let state_with_bearer = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/state")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", h.hub.hook_token()),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state_with_bearer.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn psn_failure_does_not_block_iphone_sse_and_resolve() {
+    let h = TestHarness::new(RoutingMode::Ps, 30, true);
+    h.psn_transport.set_fail_send(true);
+    h.hub
+        .store()
+        .save_push_subscription(&PushSubscriptionRecord {
+            endpoint: "https://push.example/iphone".to_string(),
+            p256dh: "p256dh".to_string(),
+            auth: "auth".to_string(),
+            user_agent: None,
+            created_at: 1_700_000_000_000,
+        })
+        .unwrap();
+
+    let cookie = h.pair_mobile_cookie().await;
+    let mut sse_rx = h.hub.subscribe_events();
+
+    let hub_clone = h.hub.clone();
+    let submit_task = tokio::spawn(async move {
+        hub_clone
+            .submit_and_wait(IncomingHookEvent {
+                id: Some("dec-psn-fail".to_string()),
+                agent: AgentKind::GeminiCli,
+                kind: DecisionKind::ToolApproval,
+                session_id: "sess-fail".to_string(),
+                project_name: "resilient".to_string(),
+                tool_name: Some("Bash".to_string()),
+                command: Some("cargo test".to_string()),
+                file_path: None,
+                scope_pattern: None,
+                summary: Some("Run: cargo test".to_string()),
+                detail: "cargo test".to_string(),
+                options: None,
+                risk: Some(RiskLevel::Medium),
+                blocking: Some(true),
+                ttl_ms: Some(15_000),
+            })
+            .await
+            .unwrap()
+    });
+
+    // SSE still delivers DecisionCreated despite PSN failure
+    let evt = tokio::time::timeout(Duration::from_secs(2), sse_rx.recv())
+        .await
+        .expect("SSE must not be blocked by PSN failure")
+        .unwrap();
+    assert!(matches!(evt, HubEvent::DecisionCreated { .. }));
+
+    // Give Push a moment to record
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.push_dispatcher.sent().len(), 1);
+
+    // iPhone resolution still succeeds cleanly despite PSN failing on resolution sync too
+    let resolve_resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/decisions/dec-psn-fail/resolve")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    json!({
+                        "action": "allow",
+                        "source": "iphone"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolve_resp.status(), StatusCode::OK);
+
+    let res = tokio::time::timeout(Duration::from_secs(2), submit_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(res.action, DecisionAction::Allow);
+    assert_eq!(res.source, ResponseSource::Iphone);
+}
+
+#[tokio::test]
+async fn psn_handoff_phone_and_resolve_events_wire_into_hub() {
+    let h = TestHarness::new(RoutingMode::Ps, 30, true);
+    h.hub
+        .store()
+        .save_push_subscription(&PushSubscriptionRecord {
+            endpoint: "https://push.example/iphone-handoff".to_string(),
+            p256dh: "p256dh".to_string(),
+            auth: "auth".to_string(),
+            user_agent: None,
+            created_at: 1_700_000_000_000,
+        })
+        .unwrap();
+
+    let mut sse_rx = h.hub.subscribe_events();
+    let hub_clone = h.hub.clone();
+    let submit_task = tokio::spawn(async move {
+        hub_clone
+            .submit_and_wait(IncomingHookEvent {
+                id: Some("dec-psn-evt".to_string()),
+                agent: AgentKind::Claude,
+                kind: DecisionKind::ToolApproval,
+                session_id: "sess-psn".to_string(),
+                project_name: "psn-proj".to_string(),
+                tool_name: Some("Bash".to_string()),
+                command: Some("git status".to_string()),
+                file_path: None,
+                scope_pattern: None,
+                summary: Some("Run: git status".to_string()),
+                detail: "git status".to_string(),
+                options: None,
+                risk: Some(RiskLevel::Low),
+                blocking: Some(true),
+                ttl_ms: Some(15_000),
+            })
+            .await
+            .unwrap()
+    });
+
+    // Drain DecisionCreated
+    let _ = tokio::time::timeout(Duration::from_secs(2), sse_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Simulate PsnBridge HandoffPhone event -> high-priority Web Push + SSE highlight
+    h.hub
+        .handle_psn_bridge_event(PsnBridgeEvent::HandoffPhone {
+            request_id: "dec-psn-evt".to_string(),
+            short_id: 1,
+        })
+        .await;
+
+    let handoff_evt = tokio::time::timeout(Duration::from_secs(2), sse_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        handoff_evt,
+        HubEvent::HandoffPhone {
+            short_id: 1,
+            ..
+        }
+    ));
+    let pushes = h.push_dispatcher.sent();
+    assert!(
+        pushes
+            .iter()
+            .any(|(_, payload, urgency)| payload.urgent && *urgency == PushUrgency::High),
+        "expected urgent high-priority push for handoff_phone, got {pushes:?}"
+    );
+
+    // Simulate PsnBridge Resolved event -> wakes waiting hook + SSE DecisionResolved
+    let psn_resp = DecisionResponse {
+        request_id: "dec-psn-evt".to_string(),
+        action: DecisionAction::Allow,
+        selected_option: None,
+        text: None,
+        source: ResponseSource::PlayStation,
+        resolved_at: chrono::Utc::now().timestamp_millis(),
+    };
+    h.hub
+        .handle_psn_bridge_event(PsnBridgeEvent::Resolved {
+            request_id: "dec-psn-evt".to_string(),
+            response: psn_resp.clone(),
+        })
+        .await;
+
+    let hook_res = tokio::time::timeout(Duration::from_secs(2), submit_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hook_res.action, DecisionAction::Allow);
+    assert_eq!(hook_res.source, ResponseSource::PlayStation);
+}
+
+#[tokio::test]
+async fn vapid_key_file_perms_and_expired_subscription_pruning() {
+    let h = TestHarness::new(RoutingMode::Iphone, 30, false);
+    let cookie = h.pair_mobile_cookie().await;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for file in ["vapid.json", "auth.json"] {
+            let mode = std::fs::metadata(h.home.join(file))
+                .expect(file)
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{file} must have 0600 permissions");
+        }
+    }
+
+    // Fetch VAPID public key
+    let vapid_resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/push/vapid-key")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vapid_resp.status(), StatusCode::OK);
+    let vapid_json = response_json(vapid_resp).await;
+    let pub_key = vapid_json["public_key"].as_str().unwrap();
+    assert_eq!(
+        pub_key.len(),
+        87,
+        "uncompressed P-256 base64url public key should be 87 chars"
+    );
+
+    // Subscribe two endpoints; mark one as expired (404/410)
+    for ep in ["https://push.example/dead", "https://push.example/live"] {
+        let sub_resp = h
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/push/subscribe")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        json!({
+                            "endpoint": ep,
+                            "keys": {
+                                "p256dh": "p256dh-val",
+                                "auth": "auth-val"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sub_resp.status(), StatusCode::OK);
+    }
+
+    h.push_dispatcher.expire_endpoint("https://push.example/dead");
+
+    // Trigger non-blocking push notification
+    let _ = h
+        .hub
+        .submit_and_wait(IncomingHookEvent {
+            id: Some("info-prune".to_string()),
+            agent: AgentKind::Claude,
+            kind: DecisionKind::TurnStopInfo,
+            session_id: "s".to_string(),
+            project_name: "p".to_string(),
+            tool_name: None,
+            command: None,
+            file_path: None,
+            scope_pattern: None,
+            summary: Some("Done".to_string()),
+            detail: "Done".to_string(),
+            options: None,
+            risk: None,
+            blocking: Some(false),
+            ttl_ms: Some(10_000),
+        })
+        .await
+        .unwrap();
+
+    let remaining = h.hub.store().list_push_subscriptions().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].endpoint, "https://push.example/live");
+}
+
+#[tokio::test]
+async fn expired_decision_returns_defer_local() {
+    let h = TestHarness::new(RoutingMode::Iphone, 30, false);
+    let mut sse_rx = h.hub.subscribe_events();
+
+    let resp = h
+        .hub
+        .submit_and_wait(IncomingHookEvent {
+            id: Some("dec-expire-1".to_string()),
+            agent: AgentKind::Claude,
+            kind: DecisionKind::ToolApproval,
+            session_id: "sess-exp".to_string(),
+            project_name: "exp-proj".to_string(),
+            tool_name: Some("Bash".to_string()),
+            command: Some("echo hi".to_string()),
+            file_path: None,
+            scope_pattern: None,
+            summary: Some("Run: echo hi".to_string()),
+            detail: "echo hi".to_string(),
+            options: None,
+            risk: Some(RiskLevel::Low),
+            blocking: Some(true),
+            ttl_ms: Some(120),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(resp.action, DecisionAction::DeferLocal);
+    assert_eq!(resp.source, ResponseSource::Timeout);
+
+    // Drain DecisionCreated then expect DecisionExpired
+    let mut saw_expired = false;
+    for _ in 0..4 {
+        if let Ok(Ok(HubEvent::DecisionExpired { request_id, .. })) =
+            tokio::time::timeout(Duration::from_millis(300), sse_rx.recv()).await
+        {
+            if request_id == "dec-expire-1" {
+                saw_expired = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_expired, "expected DecisionExpired SSE event");
+}
+
+#[tokio::test]
+async fn http_sse_stream_delivers_snapshot_and_live_mode_events() {
+    use futures_util::StreamExt;
+
+    let h = TestHarness::new(RoutingMode::Auto, 10, false);
+    let cookie = h.pair_mobile_cookie().await;
+
+    let resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/events")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(content_type.contains("text/event-stream"));
+
+    let mut body_stream = resp.into_body().into_data_stream();
+
+    // First SSE chunk should contain the initial `snapshot` event
+    let first_chunk = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+        .await
+        .expect("timed out waiting for SSE snapshot")
+        .expect("stream ended")
+        .expect("chunk ok");
+    let first_text = String::from_utf8_lossy(&first_chunk);
+    assert!(
+        first_text.contains("event: snapshot"),
+        "expected snapshot event, got: {first_text}"
+    );
+
+    // Change mode via POST /v1/mode and verify live `mode_changed` SSE frame arrives
+    let mode_resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/mode")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(json!({ "mode": "iphone" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mode_resp.status(), StatusCode::OK);
+    assert_eq!(response_json(mode_resp).await, json!({ "mode": "iphone" }));
+
+    let second_chunk = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+        .await
+        .expect("timed out waiting for SSE mode_changed")
+        .expect("stream ended")
+        .expect("chunk ok");
+    let second_text = String::from_utf8_lossy(&second_chunk);
+    assert!(
+        second_text.contains("event: mode_changed"),
+        "expected mode_changed event, got: {second_text}"
+    );
+    assert!(second_text.contains("\"iphone\""));
+}
+
+#[tokio::test]
+async fn psn_55_day_token_renewal_warning_surfaces_in_state_and_alerts() {
+    let h = TestHarness::new(RoutingMode::Ps, 30, true);
+    *h.psn_transport.days_remaining.lock().unwrap() = Some(4);
+    h.hub
+        .store()
+        .save_push_subscription(&PushSubscriptionRecord {
+            endpoint: "https://push.example/token-warn".to_string(),
+            p256dh: "p256dh".to_string(),
+            auth: "auth".to_string(),
+            user_agent: None,
+            created_at: 1_700_000_000_000,
+        })
+        .unwrap();
+
+    let cookie = h.pair_mobile_cookie().await;
+    let state_resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/state")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state_resp.status(), StatusCode::OK);
+    let state_json = response_json(state_resp).await;
+    assert_eq!(state_json["psn_token_days_remaining"], json!(4));
+    assert_eq!(state_json["psn_token_renewal_warning"], json!(true));
+
+    let mut sse_rx = h.hub.subscribe_events();
+    assert_eq!(h.hub.check_psn_token_renewal().await, Some(4));
+
+    let evt = tokio::time::timeout(Duration::from_secs(1), sse_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        evt,
+        HubEvent::TokenRenewalWarning { days_remaining: 4 }
+    ));
+    assert_eq!(h.platform.notifications.lock().unwrap().len(), 1);
+    assert_eq!(h.push_dispatcher.sent().len(), 1);
+
+    // Immediate second check is throttled (no duplicate desktop/push spam)
+    assert_eq!(h.hub.check_psn_token_renewal().await, Some(4));
+    assert_eq!(h.platform.notifications.lock().unwrap().len(), 1);
+    assert_eq!(h.push_dispatcher.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn background_psn_bridge_relay_wakes_waiting_hook_on_psn_reply() {
+    let h = TestHarness::new(RoutingMode::Ps, 30, true);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handles = h.hub.spawn_background_tasks(shutdown_rx);
+
+    let mut sse_rx = h.hub.subscribe_events();
+    let hub_clone = h.hub.clone();
+    let submit_task = tokio::spawn(async move {
+        hub_clone
+            .submit_and_wait(IncomingHookEvent {
+                id: Some("dec-psn-bg-1".to_string()),
+                agent: AgentKind::Claude,
+                kind: DecisionKind::ToolApproval,
+                session_id: "sess-bg".to_string(),
+                project_name: "bg-proj".to_string(),
+                tool_name: Some("Bash".to_string()),
+                command: Some("cargo check".to_string()),
+                file_path: None,
+                scope_pattern: None,
+                summary: Some("Run: cargo check".to_string()),
+                detail: "cargo check".to_string(),
+                options: None,
+                risk: Some(RiskLevel::Medium),
+                blocking: Some(true),
+                ttl_ms: Some(15_000),
+            })
+            .await
+            .unwrap()
+    });
+
+    // Wait for DecisionCreated
+    let _ = tokio::time::timeout(Duration::from_secs(2), sse_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Queue a PSN reply 'y' from main player and trigger a single poll
+    h.psn_transport.incoming.lock().unwrap().push_back(Ok(vec![
+        PsnMessage {
+            id: "psn-msg-1".to_string(),
+            sender_online_id: "player_main".to_string(),
+            body: "y".to_string(),
+            created_at_ms: chrono::Utc::now().timestamp_millis() + 1_000,
+        },
+    ]));
+    let processed = h.hub.psn().unwrap().poll_once().await.unwrap();
+    assert_eq!(processed, 1);
+
+    // Waiting hook wakes automatically via the background PSN relay
+    let hook_res = tokio::time::timeout(Duration::from_secs(2), submit_task)
+        .await
+        .expect("hook did not wake on PSN reply")
+        .unwrap();
+    assert_eq!(hook_res.action, DecisionAction::Allow);
+    assert_eq!(hook_res.source, ResponseSource::PlayStation);
+
+    // Clean shutdown of all background tasks
+    let _ = shutdown_tx.send(true);
+    for handle in handles {
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("background task did not exit on shutdown")
+            .expect("background task panicked");
+    }
+}
