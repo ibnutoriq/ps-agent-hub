@@ -1821,3 +1821,213 @@ async fn iphone_mode_resolve_does_not_wake_psn_polling_loop() {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn embedded_pwa_assets_served_with_correct_mime() {
+    let h = TestHarness::new(RoutingMode::Auto, 0, false);
+
+    // 1. GET / -> 200 text/html; charset=utf-8
+    let index_resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(index_resp.status(), StatusCode::OK);
+    let index_ct = index_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .expect("Content-Type on /")
+        .to_str()
+        .unwrap();
+    assert!(
+        index_ct.starts_with("text/html"),
+        "expected text/html, got {index_ct}"
+    );
+    let index_body = String::from_utf8(
+        to_bytes(index_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(index_body.contains("PS Agent Hub"));
+    assert!(index_body.contains("viewport-fit=cover"));
+    assert!(index_body.contains("/manifest.json"));
+    assert!(index_body.contains("/app.css"));
+    assert!(index_body.contains("/app.js"));
+
+    // 2. GET /manifest.json -> 200 application/json
+    let manifest_resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/manifest.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(manifest_resp.status(), StatusCode::OK);
+    let manifest_ct = manifest_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .expect("Content-Type on /manifest.json")
+        .to_str()
+        .unwrap();
+    assert!(
+        manifest_ct.starts_with("application/json"),
+        "expected application/json, got {manifest_ct}"
+    );
+    let manifest_json = response_json(manifest_resp).await;
+    assert_eq!(manifest_json["display"], "standalone");
+    assert_eq!(manifest_json["start_url"], "/");
+
+    // 3. GET /sw.js -> 200 application/javascript + Service-Worker-Allowed: / + Cache-Control: no-cache
+    let sw_resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/sw.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sw_resp.status(), StatusCode::OK);
+    let sw_ct = sw_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .expect("Content-Type on /sw.js")
+        .to_str()
+        .unwrap();
+    assert!(
+        sw_ct.starts_with("application/javascript"),
+        "expected application/javascript, got {sw_ct}"
+    );
+    assert_eq!(
+        sw_resp
+            .headers()
+            .get("service-worker-allowed")
+            .and_then(|v| v.to_str().ok()),
+        Some("/")
+    );
+    assert!(
+        sw_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("no-cache")),
+        "expected Cache-Control: no-cache on /sw.js"
+    );
+    let sw_body = String::from_utf8(
+        to_bytes(sw_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(sw_body.contains("push"));
+    assert!(sw_body.contains("notificationclick"));
+
+    // 4. GET /app.css -> 200 text/css
+    let css_resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/app.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(css_resp.status(), StatusCode::OK);
+    let css_ct = css_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .expect("Content-Type on /app.css")
+        .to_str()
+        .unwrap();
+    assert!(
+        css_ct.starts_with("text/css"),
+        "expected text/css, got {css_ct}"
+    );
+    let css_body = to_bytes(css_resp.into_body(), usize::MAX).await.unwrap();
+    assert!(!css_body.is_empty());
+
+    // 5. GET /app.js -> 200 application/javascript (and strict XSS safety: no innerHTML)
+    let js_resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/app.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js_resp.status(), StatusCode::OK);
+    let js_ct = js_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .expect("Content-Type on /app.js")
+        .to_str()
+        .unwrap();
+    assert!(
+        js_ct.starts_with("application/javascript"),
+        "expected application/javascript, got {js_ct}"
+    );
+    let js_body = String::from_utf8(
+        to_bytes(js_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!js_body.is_empty());
+    assert!(
+        !js_body.contains("innerHTML"),
+        "app.js must never use innerHTML to prevent XSS"
+    );
+
+    // 6. GET /icon.svg -> 200 image/svg+xml
+    let icon_resp = h
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/icon.svg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(icon_resp.status(), StatusCode::OK);
+    let icon_ct = icon_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .expect("Content-Type on /icon.svg")
+        .to_str()
+        .unwrap();
+    assert!(
+        icon_ct.starts_with("image/svg+xml"),
+        "expected image/svg+xml, got {icon_ct}"
+    );
+    let icon_body = String::from_utf8(
+        to_bytes(icon_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(icon_body.contains("<svg"));
+}

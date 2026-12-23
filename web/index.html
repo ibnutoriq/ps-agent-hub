@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b101b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="PS Agent Hub">
+  <title>PS Agent Hub</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Pairing View -->
+    <main id="pairing-view" class="pairing-view hidden" aria-label="Device Pairing">
+      <section class="pair-card">
+        <div class="pair-header">
+          <img src="/icon.svg" alt="" class="brand-icon" width="48" height="48">
+          <div>
+            <h1 class="brand-title">PS Agent Hub</h1>
+            <p id="pair-subtitle" class="muted"></p>
+          </div>
+        </div>
+        <form id="pair-form" class="pair-form" autocomplete="off">
+          <label id="pair-label" for="pair-code-input" class="field-label"></label>
+          <input
+            id="pair-code-input"
+            name="token"
+            type="text"
+            inputmode="text"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+            class="text-input"
+            required
+          >
+          <p id="pair-error" class="error-banner hidden" role="alert"></p>
+          <button id="pair-submit-btn" type="submit" class="btn btn-primary btn-block"></button>
+        </form>
+      </section>
+    </main>
+
+    <!-- Main Companion App View -->
+    <div id="main-view" class="main-view hidden">
+      <header class="top-bar">
+        <div class="top-row">
+          <div class="brand-cluster">
+            <img src="/icon.svg" alt="" class="brand-icon-sm" width="28" height="28">
+            <span class="brand-name">PS Agent Hub</span>
+            <span id="conn-badge" class="status-pill status-connecting"></span>
+          </div>
+          <div class="header-actions">
+            <button id="push-btn" type="button" class="btn btn-chip"></button>
+            <button id="lang-btn" type="button" class="btn btn-chip" aria-label="Switch language">EN</button>
+          </div>
+        </div>
+
+        <div class="controls-row">
+          <div id="mode-switcher" class="mode-switcher" role="group" aria-label="Routing mode">
+            <button type="button" class="mode-btn" data-mode="auto">Auto</button>
+            <button type="button" class="mode-btn" data-mode="ps">PS</button>
+            <button type="button" class="mode-btn" data-mode="iphone">iPhone</button>
+            <button type="button" class="mode-btn" data-mode="off">Off</button>
+          </div>
+          <span id="psn-health-badge" class="psn-badge"></span>
+        </div>
+
+        <div id="token-warning-banner" class="warning-banner hidden" role="status"></div>
+        <div id="toast-banner" class="toast-banner hidden" role="status" aria-live="polite"></div>
+      </header>
+
+      <main class="content">
+        <section class="panel" aria-labelledby="pending-heading">
+          <div class="section-header">
+            <h2 id="pending-heading" class="section-title"></h2>
+            <span id="pending-count" class="count-pill">0</span>
+          </div>
+          <div id="pending-list" class="card-stack"></div>
+          <p id="pending-empty" class="empty-state hidden"></p>
+        </section>
+
+        <section class="panel" aria-labelledby="grants-heading">
+          <div class="section-header">
+            <h2 id="grants-heading" class="section-title"></h2>
+            <span id="grants-count" class="count-pill">0</span>
+          </div>
+          <div id="grants-list" class="card-stack"></div>
+          <p id="grants-empty" class="empty-state hidden"></p>
+        </section>
+
+        <section class="panel" aria-labelledby="history-heading">
+          <div class="section-header">
+            <h2 id="history-heading" class="section-title"></h2>
+            <span id="history-count" class="count-pill">0</span>
+          </div>
+          <div id="history-list" class="card-stack"></div>
+          <p id="history-empty" class="empty-state hidden"></p>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

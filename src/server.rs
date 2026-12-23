@@ -3,13 +3,14 @@ use crate::model::{DecisionAction, DecisionResponse, ResponseSource, RoutingMode
 use crate::store::{PushSubscriptionRecord, ResolveOutcome};
 use axum::extract::{FromRequestParts, Path, State};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::stream::{self, Stream, StreamExt};
+use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::convert::Infallible;
@@ -20,6 +21,10 @@ use tracing::warn;
 
 pub const HOOK_TOKEN_HEADER: &str = "X-PS-Hub-Hook-Token";
 pub const SESSION_COOKIE_NAME: &str = "ps_hub_session";
+
+#[derive(Embed)]
+#[folder = "web/"]
+struct WebAssets;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AuthPrincipal {
@@ -180,6 +185,12 @@ fn authenticate_user(hub: &Hub, headers: &HeaderMap) -> Option<AuthPrincipal> {
 
 pub fn build_router(hub: Arc<Hub>) -> Router {
     Router::new()
+        .route("/", get(index_asset_handler))
+        .route("/manifest.json", get(manifest_asset_handler))
+        .route("/sw.js", get(sw_asset_handler))
+        .route("/app.css", get(css_asset_handler))
+        .route("/app.js", get(js_asset_handler))
+        .route("/icon.svg", get(icon_asset_handler))
         .route("/health", get(health_handler))
         .route("/v1/pair/consume", post(pair_consume_handler))
         .route(
@@ -196,6 +207,64 @@ pub fn build_router(hub: Arc<Hub>) -> Router {
         .route("/v1/push/vapid-key", get(vapid_key_handler))
         .route("/v1/push/subscribe", post(push_subscribe_handler))
         .with_state(hub)
+}
+
+fn serve_embedded_asset(
+    path: &str,
+    content_type: &'static str,
+    extra_headers: &[(&'static str, &'static str)],
+) -> Response {
+    match WebAssets::get(path) {
+        Some(file) => {
+            let mut resp = (StatusCode::OK, file.data.into_owned()).into_response();
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            for &(name, value) in extra_headers {
+                resp.headers_mut().insert(
+                    HeaderName::from_static(name),
+                    HeaderValue::from_static(value),
+                );
+            }
+            resp
+        }
+        None => error_response(StatusCode::NOT_FOUND, "asset_not_found"),
+    }
+}
+
+async fn index_asset_handler() -> Response {
+    serve_embedded_asset(
+        "index.html",
+        "text/html; charset=utf-8",
+        &[("cache-control", "no-cache")],
+    )
+}
+
+async fn manifest_asset_handler() -> Response {
+    serve_embedded_asset(
+        "manifest.json",
+        "application/json",
+        &[("cache-control", "no-cache")],
+    )
+}
+
+async fn sw_asset_handler() -> Response {
+    serve_embedded_asset(
+        "sw.js",
+        "application/javascript; charset=utf-8",
+        &[("service-worker-allowed", "/"), ("cache-control", "no-cache")],
+    )
+}
+
+async fn css_asset_handler() -> Response {
+    serve_embedded_asset("app.css", "text/css; charset=utf-8", &[])
+}
+
+async fn js_asset_handler() -> Response {
+    serve_embedded_asset("app.js", "application/javascript; charset=utf-8", &[])
+}
+
+async fn icon_asset_handler() -> Response {
+    serve_embedded_asset("icon.svg", "image/svg+xml", &[])
 }
 
 async fn health_handler() -> impl IntoResponse {
