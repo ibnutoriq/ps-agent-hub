@@ -1,4 +1,6 @@
+pub mod agents;
 pub mod config;
+pub mod hook_cmd;
 pub mod hub;
 pub mod model;
 pub mod platform;
