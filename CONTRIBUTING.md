@@ -32,10 +32,10 @@ src/
 ├── hub.rs           # Central router, event fan-out, expiry sweeper
 ├── hook_cmd.rs      # Dual-safety hook runner (native-preserving / delegated-gatekeeper)
 ├── installer.rs     # Safe hook config merger & backup manager
-├── server.rs        # Axum HTTP/SSE API, pairing, rate limiting, embedded PWA routes
+├── server.rs        # Axum HTTP/SSE API, pairing, pre-body auth, embedded PWA routes
 ├── push.rs          # VAPID keypair management & Web Push dispatcher
 ├── agents/          # AgentAdapter implementations (claude, codex, gemini, antigravity)
-├── psn/             # PsnTransport, RustPsnClient, Zero-Idle PsnBridge, reply parser
+├── psn/             # PsnTransport, RustPsnClient (governor 300 req/15m rate limiter), Zero-Idle PsnBridge, reply parser
 └── platform/        # PlatformHost implementations (macos, portable Linux/StubHost)
 web/                 # Embedded mobile/desktop companion PWA (HTML/CSS/JS/SW)
 tests/               # End-to-end integration tests

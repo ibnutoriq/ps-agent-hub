@@ -16,10 +16,11 @@ All sensitive state is stored inside `$PS_HUB_HOME` (default `~/.config/ps-agent
 - `config.json` — hub configuration
 - `hub.db` — SQLite database storing decisions, session grants, and hashed PWA tokens
 
-### 3. Authentication & Rate Limiting
-- **Hook endpoints** require a cryptographically random Bearer token (`auth.json`), verified before reading/parsing request bodies.
-- **Mobile PWA pairing** uses single-use, time-limited pairing tokens (`ps-hub pair`, default TTL 600s) that exchange into `HttpOnly`, `SameSite=Strict` session cookies stored as SHA-256 hashes in SQLite.
-- Pairing and API endpoints enforce rate limiting to mitigate brute-force attempts.
+### 3. Authentication & Isolation
+- **Hook endpoints** (`/v1/hook/should-intercept`, `/v1/hook/decisions`) require a cryptographically random local hook token (`auth.json`) passed in the `X-PS-Hub-Hook-Token` header, verified before reading/parsing request bodies.
+- **User & CLI endpoints** (`/v1/state`, `/v1/events`, `/v1/decisions/{id}/resolve`, `/v1/mode`, `/v1/grants`, `/v1/push/*`) require either a valid `ps_hub_session` cookie or an `Authorization: Bearer` token, also verified before request body extraction.
+- **Mobile PWA pairing** uses single-use, time-limited pairing tokens (`ps-hub pair`, default TTL 600s) that exchange into `HttpOnly; SameSite=Lax` session cookies (plus `Secure` when served behind HTTPS / `X-Forwarded-Proto: https`), stored as SHA-256 hashes in SQLite.
+- HTTP access is protected by loopback-only binding (`127.0.0.1:7788`), Tailscale private tailnet isolation, and single-use expiring pairing tokens. Outbound PSN API calls in `src/psn/client.rs` additionally enforce `governor` rate limiting (300 requests per 15 minutes) to prevent PSN throttling.
 
 ### 4. Risk Classification & `HIGH`-Risk Guardrails
 - Incoming commands and file edits are classified into `LOW`, `MEDIUM`, or `HIGH` risk (`src/risk.rs`).

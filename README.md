@@ -78,7 +78,7 @@ flowchart LR
     end
 
     A1 & A2 & A3 & A4 -->|"stdin JSON"| Hook
-    Hook -->|"POST /api/hook/decision<br/>(127.0.0.1 + Bearer)"| Daemon
+    Hook -->|"POST /v1/hook/should-intercept &<br/>POST /v1/hook/decisions<br/>(127.0.0.1 + X-PS-Hub-Hook-Token)"| Daemon
     Daemon <--> Store
     Daemon --> Risk
     Daemon --> PSN
@@ -224,7 +224,7 @@ When a notification pops up on your **PS5 (Game Base)** or **PS4 (Messages)**, p
 
 ### Built-In Safety Rules
 - **`HIGH`-risk guard**: Destructive commands (`rm -rf`, `git push --force`, `sudo`, `DROP TABLE`, etc.) and sensitive file paths (`.env`, `~/.ssh/`, credentials) **cannot** be approved with plain `y` or `a` on PlayStation. You must explicitly reply `y!` or inspect the full diff on the mobile PWA.
-- **Automatic URL sanitization**: Outbound PSN messages automatically strip `http://`, `https://`, and bare domain URLs (replacing them with `[url]` or `[domain]`) and clamp line lengths so PlayStation never flags or blocks messages as spam.
+- **Automatic URL & secret sanitization**: Outbound PSN messages automatically strip URL schemes (`http://`, `https://`, `wss://`, `ws://`, `ftp://`), replace dots in web TLDs and IPv4 addresses with ` [dot] ` (e.g., `example [dot] com`), mask common secrets (`[REDACTED]`), and clamp prompts to 240 characters so PlayStation never flags or blocks messages as spam.
 
 ---
 
