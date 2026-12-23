@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="PS Agent Hub">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect x="28" y="28" width="456" height="456" rx="92" fill="none" stroke="url(#accent)" stroke-width="14" stroke-opacity="0.45"/>
+  <circle cx="172" cy="184" r="34" fill="none" stroke="#38bdf8" stroke-width="16"/>
+  <polygon points="340,146 376,214 304,214" fill="none" stroke="#22c55e" stroke-width="16" stroke-linejoin="round"/>
+  <rect x="142" y="294" width="60" height="60" rx="8" fill="none" stroke="#f472b6" stroke-width="16"/>
+  <path d="M312 296 L368 352 M368 296 L312 352" stroke="#f59e0b" stroke-width="16" stroke-linecap="round"/>
+  <circle cx="256" cy="256" r="24" fill="url(#accent)"/>
+</svg>

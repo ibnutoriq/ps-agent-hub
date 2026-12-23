@@ -1,0 +1,19 @@
+{
+  "name": "PS Agent Hub",
+  "short_name": "PS Hub",
+  "description": "PlayStation & mobile (iOS & Android) remote approval hub for Claude Code, Codex CLI, Gemini CLI & Antigravity",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b101b",
+  "theme_color": "#0b101b",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
