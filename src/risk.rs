@@ -251,9 +251,18 @@ fn classify_single_segment(segment: &str, depth: usize) -> RiskLevel {
 
     let has_redirect = has_output_redirection(trimmed);
     let words = split_shell_words(trimmed);
-    let args: Vec<&str> = words
+    let args: Vec<&str> = words.iter().map(String::as_str).collect();
+    classify_command_words(&args, has_redirect, depth)
+}
+
+fn classify_command_words(raw_args: &[&str], has_redirect: bool, depth: usize) -> RiskLevel {
+    if depth > MAX_RECURSION_DEPTH {
+        return RiskLevel::High;
+    }
+
+    let args: Vec<&str> = raw_args
         .iter()
-        .map(String::as_str)
+        .copied()
         .skip_while(|w| is_env_assignment(w))
         .collect();
 
@@ -281,43 +290,69 @@ fn classify_single_segment(segment: &str, depth: usize) -> RiskLevel {
         return classify_shell_command(&joined, depth + 1).max(RiskLevel::Medium);
     }
 
-    // Transparent prefix wrappers like env, nohup, timeout, nice, command, xargs.
-    if matches!(cmd.as_str(), "nohup" | "nice" | "command" | "builtin") && !rest.is_empty() {
-        let inner = rest.join(" ");
-        return classify_shell_command(&inner, depth + 1);
+    // Transparent prefix wrappers: unwrap and classify the remaining token slice directly
+    // without re-joining so quoted arguments (e.g. `sh -c "git push --force"`) stay intact.
+    if matches!(cmd.as_str(), "nohup" | "command" | "builtin") {
+        let inner_args = skip_wrapper_flags(rest, &[]);
+        if !inner_args.is_empty() {
+            return classify_command_words(inner_args, has_redirect, depth + 1);
+        }
+        return RiskLevel::Medium;
+    }
+
+    if cmd == "nice" {
+        let inner_args = skip_wrapper_flags(rest, &["-n", "--adjustment"]);
+        if !inner_args.is_empty() {
+            return classify_command_words(inner_args, has_redirect, depth + 1);
+        }
+        return RiskLevel::Medium;
     }
 
     if cmd == "env" {
-        let inner_args: Vec<&str> = rest
+        let after_flags = skip_wrapper_flags(rest, &["-u", "-C", "--unset", "--chdir"]);
+        let inner_args: Vec<&str> = after_flags
             .iter()
             .copied()
-            .skip_while(|a| a.starts_with('-') || is_env_assignment(a))
+            .skip_while(|a| is_env_assignment(a))
             .collect();
         if !inner_args.is_empty() {
-            return classify_shell_command(&inner_args.join(" "), depth + 1);
+            return classify_command_words(&inner_args, has_redirect, depth + 1);
         }
         return RiskLevel::Medium;
     }
 
     if cmd == "timeout" {
-        // Skip flags and the duration argument.
-        let mut iter = rest.iter().copied().skip_while(|a| a.starts_with('-'));
-        let _duration = iter.next();
-        let inner_args: Vec<&str> = iter.collect();
-        if !inner_args.is_empty() {
-            return classify_shell_command(&inner_args.join(" "), depth + 1);
+        let after_flags = skip_wrapper_flags(rest, &["-s", "-k", "--signal", "--kill-after"]);
+        // Skip the duration argument.
+        if let Some(inner_args) = after_flags.get(1..) {
+            if !inner_args.is_empty() {
+                return classify_command_words(inner_args, has_redirect, depth + 1);
+            }
         }
         return RiskLevel::Medium;
     }
 
     if cmd == "xargs" {
-        let inner_args: Vec<&str> = rest
-            .iter()
-            .copied()
-            .skip_while(|a| a.starts_with('-'))
-            .collect();
+        let inner_args = skip_wrapper_flags(
+            rest,
+            &[
+                "-I",
+                "-J",
+                "-L",
+                "-n",
+                "-P",
+                "-s",
+                "-d",
+                "-E",
+                "-a",
+                "--replace",
+                "--max-args",
+                "--max-procs",
+                "--delimiter",
+            ],
+        );
         if !inner_args.is_empty() {
-            return classify_shell_command(&inner_args.join(" "), depth + 1)
+            return classify_command_words(inner_args, has_redirect, depth + 1)
                 .max(RiskLevel::Medium);
         }
         return RiskLevel::Medium;
@@ -334,6 +369,26 @@ fn classify_single_segment(segment: &str, depth: usize) -> RiskLevel {
     }
 
     RiskLevel::Medium
+}
+
+fn skip_wrapper_flags<'a>(args: &'a [&'a str], value_flags: &[&str]) -> &'a [&'a str] {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            return &args[i + 1..];
+        }
+        if value_flags.contains(&arg) {
+            i = (i + 2).min(args.len());
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    &args[i..]
 }
 
 fn is_high_risk_command(cmd: &str, args: &[&str]) -> bool {
@@ -368,21 +423,67 @@ fn is_high_risk_command(cmd: &str, args: &[&str]) -> bool {
         }),
         "git" => is_high_risk_git(args),
         "find" => args.contains(&"-delete"),
-        "npm" | "pnpm" | "yarn" | "cargo" => args.first() == Some(&"publish"),
+        "npm" | "pnpm" | "yarn" | "bun" | "cargo" => {
+            args.first() == Some(&"publish") || is_prod_deploy_script(args)
+        }
         "twine" => args.first() == Some(&"upload"),
         "docker" => {
             (args.first() == Some(&"system") && args.get(1) == Some(&"prune"))
-                || (args.first() == Some(&"rm") && args.iter().any(|a| *a == "-f" || *a == "--force"))
+                || (args.first() == Some(&"rm")
+                    && args.iter().any(|a| *a == "-f" || *a == "--force"))
         }
-        "kubectl" | "wrangler" => args.first() == Some(&"delete"),
-        "terraform" => args.first() == Some(&"destroy"),
+        "kubectl" => args.first() == Some(&"delete"),
+        "wrangler" => matches!(args.first(), Some(&"delete" | &"deploy" | &"publish")),
+        "fly" | "flyctl" => matches!(args.first(), Some(&"deploy" | &"destroy")),
+        "vercel" => args.iter().any(|a| {
+            let lower = a.to_ascii_lowercase();
+            lower == "--prod" || lower == "--target=production"
+        }),
+        "netlify" => {
+            args.first() == Some(&"deploy")
+                && args.iter().any(|a| a.eq_ignore_ascii_case("--prod"))
+        }
+        "terraform" | "tofu" => matches!(args.first(), Some(&"destroy" | &"apply")),
         "aws" => args.first() == Some(&"s3") && args.get(1) == Some(&"rm"),
         "gh" => {
             matches!(args.first(), Some(&"repo") | Some(&"release"))
                 && args.get(1) == Some(&"delete")
         }
+        "make" | "just" | "task" | "cap" | "firebase" | "heroku" | "railway" | "render" => {
+            is_prod_deploy_script(args)
+        }
+        c if c.contains("deploy") => {
+            args.is_empty()
+                || args.iter().any(|a| {
+                    let lower = a.to_ascii_lowercase();
+                    lower
+                        .split(|ch: char| !ch.is_ascii_alphanumeric())
+                        .any(|p| p == "prod" || p == "production")
+                })
+        }
         _ => false,
     }
+}
+
+fn is_prod_deploy_script(args: &[&str]) -> bool {
+    let mut has_deploy = false;
+    let mut has_prod = false;
+
+    for arg in args {
+        let lower = arg.to_ascii_lowercase();
+        let parts: Vec<&str> = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.contains(&"deploy") || parts.contains(&"release") {
+            has_deploy = true;
+        }
+        if parts.contains(&"prod") || parts.contains(&"production") {
+            has_prod = true;
+        }
+    }
+
+    has_deploy && has_prod
 }
 
 fn is_high_risk_git(args: &[&str]) -> bool {
@@ -698,11 +799,28 @@ fn extract_command_substitutions(input: &str) -> Vec<String> {
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
     let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
 
     while i < chars.len() {
         let c = chars[i];
-        if c == '\'' {
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if c == '\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if c == '\'' && !in_double {
             in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
             i += 1;
             continue;
         }
@@ -945,5 +1063,67 @@ mod tests {
             summarize_request(None, None, None, "Line 1\nLine 2"),
             "Line 1"
         );
+    }
+
+    #[test]
+    fn classify_high_risk_wrapped_quoted_subshells() {
+        let cases = [
+            r#"env FOO=1 sh -c "git push --force""#,
+            r#"timeout 30 sh -c "rm -rf ./build""#,
+            r#"nohup bash -lc "git reset --hard HEAD~1""#,
+            r#"nice -n 5 sh -c "chmod 777 /tmp/a""#,
+            r#"command sh -c "rm -rf ./dist""#,
+            r#"xargs -I{} sh -c "rm -rf {}""#,
+        ];
+
+        for cmd in cases {
+            assert_eq!(
+                classify_risk(DecisionKind::ToolApproval, Some("Bash"), cmd),
+                RiskLevel::High,
+                "expected HIGH for wrapped subshell: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_high_risk_command_substitution_with_quotes_and_escapes() {
+        let cases = [
+            r#"echo "don't $(rm -rf /tmp/x)""#,
+            r#"echo "it's `sudo rm -rf /tmp/y`""#,
+            r#"echo \"$(git push --force)\""#,
+        ];
+
+        for cmd in cases {
+            assert_eq!(
+                classify_risk(DecisionKind::ToolApproval, Some("Bash"), cmd),
+                RiskLevel::High,
+                "expected HIGH for quoted/escaped command substitution: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_high_risk_production_deploy_commands() {
+        let cases = [
+            "wrangler deploy",
+            "wrangler publish",
+            "fly deploy",
+            "flyctl deploy --app my-app",
+            "vercel --prod",
+            "vercel deploy --prod",
+            "npm run deploy:prod",
+            "pnpm run deploy:production",
+            "yarn deploy-prod",
+            "terraform apply",
+            "terraform apply -auto-approve",
+        ];
+
+        for cmd in cases {
+            assert_eq!(
+                classify_risk(DecisionKind::ToolApproval, Some("Bash"), cmd),
+                RiskLevel::High,
+                "expected HIGH for deploy/prod command: {cmd}"
+            );
+        }
     }
 }
