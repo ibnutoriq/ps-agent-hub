@@ -1,12 +1,12 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use ps5_agent_hub::config::{resolve_home_dir, HubConfig};
+use ps_agent_hub::config::{resolve_home_dir, HubConfig};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "ps5-hub",
+    name = "ps-hub",
     version,
-    about = "Remote approval hub for AI coding agents via PS5 PSN notifications and mobile PWA"
+    about = "Remote approval hub for AI coding agents via PlayStation (PS5 & PS4) PSN notifications and mobile PWA"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -26,7 +26,7 @@ fn main() -> Result<()> {
         Some(Commands::Status) | None => {
             let cfg = HubConfig::load_or_default(&home)?;
             println!(
-                "ps5-hub home={} bind={} mode={} lang={}",
+                "ps-hub home={} bind={} mode={} lang={}",
                 home.display(),
                 cfg.bind_addr,
                 cfg.mode,

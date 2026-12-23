@@ -12,7 +12,11 @@ pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:7788";
 pub const DEFAULT_IDLE_THRESHOLD_SECS: u64 = 20;
 pub const DEFAULT_HOOK_EXPIRY_SECS: u64 = 540;
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+fn default_psn_platforms() -> Vec<String> {
+    vec!["PS5".to_string(), "PS4".to_string()]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PsnConfig {
     pub enabled: bool,
@@ -22,6 +26,20 @@ pub struct PsnConfig {
     pub bot_online_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
+    #[serde(default = "default_psn_platforms")]
+    pub platforms: Vec<String>,
+}
+
+impl Default for PsnConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            main_online_id: None,
+            bot_online_id: None,
+            group_id: None,
+            platforms: default_psn_platforms(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,20 +94,20 @@ impl HubConfig {
     }
 }
 
-/// Resolves the hub state/config directory from `$PS5_HUB_HOME` or `~/.config/ps5-agent-hub`.
+/// Resolves the hub state/config directory from `$PS_HUB_HOME` or `~/.config/ps-agent-hub`.
 pub fn resolve_home_dir() -> PathBuf {
-    if let Ok(env_home) = std::env::var("PS5_HUB_HOME") {
+    if let Ok(env_home) = std::env::var("PS_HUB_HOME") {
         let trimmed = env_home.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
     }
     if let Some(home) = dirs::home_dir() {
-        return home.join(".config").join("ps5-agent-hub");
+        return home.join(".config").join("ps-agent-hub");
     }
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("ps5-agent-hub")
+        .join("ps-agent-hub")
 }
 
 /// Creates a directory (recursively) and enforces Unix `0700` permissions.
@@ -180,15 +198,20 @@ mod tests {
         assert_eq!(default_cfg.idle_threshold_secs, 20);
         assert_eq!(default_cfg.hook_expiry_secs, 540);
         assert_eq!(default_cfg.lang, Lang::En);
+        assert_eq!(
+            default_cfg.psn.platforms,
+            vec!["PS5".to_string(), "PS4".to_string()]
+        );
 
         let mut custom = default_cfg;
-        custom.mode = RoutingMode::Ps5;
+        custom.mode = RoutingMode::Ps;
         custom.lang = Lang::Id;
         custom.psn = PsnConfig {
             enabled: true,
             main_online_id: Some("player_main".to_string()),
             bot_online_id: Some("player_bot".to_string()),
             group_id: Some("grp-123".to_string()),
+            platforms: vec!["PS5".to_string(), "PS4".to_string()],
         };
         custom.save(&home).expect("save custom config");
 

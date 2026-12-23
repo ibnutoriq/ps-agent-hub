@@ -100,7 +100,8 @@ pub enum RequestStatus {
 pub enum RoutingMode {
     #[default]
     Auto,
-    Ps5,
+    #[serde(alias = "ps5")]
+    Ps,
     Iphone,
     Off,
 }
@@ -109,7 +110,7 @@ impl RoutingMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::Ps5 => "ps5",
+            Self::Ps => "ps",
             Self::Iphone => "iphone",
             Self::Off => "off",
         }
@@ -128,7 +129,7 @@ impl FromStr for RoutingMode {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
-            "ps5" => Ok(Self::Ps5),
+            "ps" | "ps5" | "ps4" | "playstation" => Ok(Self::Ps),
             "iphone" => Ok(Self::Iphone),
             "off" => Ok(Self::Off),
             other => anyhow::bail!("unknown routing mode: {other}"),
@@ -185,7 +186,8 @@ pub enum DecisionAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseSource {
-    Ps5,
+    #[serde(rename = "playstation", alias = "ps5")]
+    PlayStation,
     Iphone,
     MacCli,
     SessionGrant,
@@ -302,6 +304,19 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&RoutingMode::Auto).unwrap(),
             "\"auto\""
+        );
+        assert_eq!(serde_json::to_string(&RoutingMode::Ps).unwrap(), "\"ps\"");
+        assert_eq!(
+            serde_json::from_str::<RoutingMode>("\"ps5\"").unwrap(),
+            RoutingMode::Ps
+        );
+        assert_eq!(
+            serde_json::to_string(&ResponseSource::PlayStation).unwrap(),
+            "\"playstation\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ResponseSource>("\"ps5\"").unwrap(),
+            ResponseSource::PlayStation
         );
         assert_eq!(serde_json::to_string(&Lang::En).unwrap(), "\"en\"");
         assert_eq!(serde_json::to_string(&Lang::Id).unwrap(), "\"id\"");

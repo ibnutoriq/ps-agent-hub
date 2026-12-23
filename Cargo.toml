@@ -1,18 +1,18 @@
 [package]
-name = "ps5-agent-hub"
+name = "ps-agent-hub"
 version = "0.1.0"
 edition = "2021"
-description = "Pure Rust single-binary hub for remote approval of AI coding agents via PS5 PSN notifications and an embedded mobile PWA"
+description = "Pure Rust single-binary hub for remote approval of AI coding agents via PlayStation (PS5 & PS4) PSN notifications and an embedded mobile PWA"
 license = "MIT"
-repository = "https://github.com/ps5-agent-hub/ps5-agent-hub"
+repository = "https://github.com/ps-agent-hub/ps-agent-hub"
 readme = "README.md"
 
 [lib]
-name = "ps5_agent_hub"
+name = "ps_agent_hub"
 path = "src/lib.rs"
 
 [[bin]]
-name = "ps5-hub"
+name = "ps-hub"
 path = "src/main.rs"
 
 [dependencies]

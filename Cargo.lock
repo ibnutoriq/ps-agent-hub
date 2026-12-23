@@ -1560,7 +1560,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ps5-agent-hub"
+name = "ps-agent-hub"
 version = "0.1.0"
 dependencies = [
  "anyhow",
