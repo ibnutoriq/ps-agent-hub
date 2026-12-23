@@ -18,7 +18,11 @@ use web_push::{
 };
 
 const VAPID_FILE_NAME: &str = "vapid.json";
-const DEFAULT_VAPID_SUBJECT: &str = "mailto:noreply@ps-agent-hub.example";
+/// Apple rejects contacts on reserved TLDs (`.example`, `localhost`) with 403 `BadJwtToken`.
+const DEFAULT_VAPID_SUBJECT: &str = "mailto:noreply@example.com";
+/// Earlier default that Apple rejects; replaced on load without rotating the keypair, so
+/// existing push subscriptions stay valid.
+const REJECTED_VAPID_SUBJECT: &str = "mailto:noreply@ps-agent-hub.example";
 const DEFAULT_PUSH_TTL_SECS: u32 = 300;
 
 fn default_vapid_subject() -> String {
@@ -51,8 +55,16 @@ impl VapidKeys {
                         anyhow!("invalid VAPID private key in {}: {err}", path.display())
                     })?;
                 let derived_pub = URL_SAFE_NO_PAD.encode(partial.get_public_key());
+                let mut changed = false;
                 if keys.public_key != derived_pub {
                     keys.public_key = derived_pub;
+                    changed = true;
+                }
+                if keys.subject == REJECTED_VAPID_SUBJECT {
+                    keys.subject = default_vapid_subject();
+                    changed = true;
+                }
+                if changed {
                     keys.save(home)?;
                 }
                 Ok(keys)
@@ -384,12 +396,7 @@ mod tests {
         let keys1 = VapidKeys::load_or_generate(tmp.path()).unwrap();
         assert_eq!(keys1.private_key.len(), 43);
         assert_eq!(keys1.public_key.len(), 87);
-        assert!(
-            !keys1.subject.contains("localhost"),
-            "VAPID subject must not use localhost (rejected by Apple APNs): {}",
-            keys1.subject
-        );
-        assert_eq!(keys1.subject, "mailto:noreply@ps-agent-hub.example");
+        assert_eq!(keys1.subject, "mailto:noreply@example.com");
 
         let keys2 = VapidKeys::load_or_generate(tmp.path()).unwrap();
         assert_eq!(keys1, keys2);
@@ -404,5 +411,32 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn rejected_vapid_subject_is_migrated_without_rotating_keys() {
+        let tmp = TempDir::new().unwrap();
+        let mut old = VapidKeys::generate().unwrap();
+        old.subject = REJECTED_VAPID_SUBJECT.to_string();
+        old.save(tmp.path()).unwrap();
+
+        let migrated = VapidKeys::load_or_generate(tmp.path()).unwrap();
+        assert_eq!(migrated.subject, DEFAULT_VAPID_SUBJECT);
+        assert_eq!(migrated.private_key, old.private_key);
+        assert_eq!(migrated.public_key, old.public_key);
+
+        let on_disk: VapidKeys =
+            serde_json::from_str(&fs::read_to_string(VapidKeys::file_path(tmp.path())).unwrap())
+                .unwrap();
+        assert_eq!(on_disk, migrated);
+    }
+
+    #[test]
+    fn custom_vapid_subject_is_preserved() {
+        let tmp = TempDir::new().unwrap();
+        let mut keys = VapidKeys::generate().unwrap();
+        keys.subject = "mailto:ops@example.org".to_string();
+        keys.save(tmp.path()).unwrap();
+        assert_eq!(VapidKeys::load_or_generate(tmp.path()).unwrap(), keys);
     }
 }
