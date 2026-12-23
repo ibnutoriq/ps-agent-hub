@@ -1,6 +1,6 @@
 use crate::config::write_secret_file;
 use crate::psn::{PsnError, PsnGroupSummary, PsnMessage, PsnResult, PsnTokenState, PsnTransport};
-use crate::sanitizer::sanitize_for_psn;
+use crate::sanitizer::{sanitize_for_psn, PSN_MAX_CHARS};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use governor::clock::DefaultClock;
@@ -28,14 +28,19 @@ pub const DEFAULT_PROFILE_BASE_URL: &str =
 const PSN_CLIENT_ID: &str = "09515159-7237-4370-9b40-3806e67c0891";
 const PSN_BASIC_AUTH: &str =
     "Basic MDk1MTUxNTktNzIzNy00MzcwLTliNDAtMzgwNmU2N2MwODkxOnVjUGprYTV0bnRCMktxc1A=";
-const PSN_REDIRECT_URI: &str = "com.scee.psxandroid.sceplwrapper://redirect";
+const PSN_REDIRECT_URI: &str = "com.scee.psxandroid.scecompcall://redirect";
 const PSN_OAUTH_SCOPE: &str = "psn:mobile.v2.core psn:clientapp";
 
-/// Hard, non-bypassable client rate limit: 300 requests per 15 minutes (1 req / 3s sustained).
+/// Hard, non-bypassable client rate limit: 300 requests per 15 minutes.
 pub const PSN_RATE_LIMIT_MAX_REQUESTS: u32 = 300;
 pub const PSN_RATE_LIMIT_WINDOW_SECS: u64 = 15 * 60;
 const PSN_RATE_LIMIT_BURST: u32 = 20;
 const DEFAULT_RETRY_AFTER_SECS: u64 = 60;
+
+pub(crate) const fn psn_rate_limit_period_ms() -> u64 {
+    let sustained_budget = (PSN_RATE_LIMIT_MAX_REQUESTS - PSN_RATE_LIMIT_BURST) as u64;
+    (PSN_RATE_LIMIT_WINDOW_SECS * 1000).div_ceil(sustained_budget)
+}
 
 type DirectRateLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
 
@@ -83,8 +88,7 @@ impl RustPsnClient {
             .build()
             .map_err(|err| PsnError::Http(format!("failed to build reqwest client: {err}")))?;
 
-        let replenish_secs = PSN_RATE_LIMIT_WINDOW_SECS / u64::from(PSN_RATE_LIMIT_MAX_REQUESTS);
-        let quota = Quota::with_period(Duration::from_secs(replenish_secs))
+        let quota = Quota::with_period(Duration::from_millis(psn_rate_limit_period_ms()))
             .expect("non-zero rate limit period")
             .allow_burst(NonZeroU32::new(PSN_RATE_LIMIT_BURST).expect("non-zero burst"));
         let limiter = RateLimiter::direct(quota);
@@ -451,9 +455,10 @@ impl PsnTransport for RustPsnClient {
         Ok(parse_basic_presence_online(&json, allowed_platforms))
     }
 
-    /// Endpoint 4: Sends a group chat message after mandatory, non-bypassable sanitization.
+    /// Endpoint 4: Sends a group chat message after mandatory, non-bypassable sanitization
+    /// and UTF-8 char-safe truncation to `<= PSN_MAX_CHARS` (240 chars).
     async fn send_group_message(&self, group_id: &str, body: &str) -> PsnResult<()> {
-        let sanitized = sanitize_for_psn(body);
+        let sanitized = truncate_chars(&sanitize_for_psn(body), PSN_MAX_CHARS);
         if sanitized.trim().is_empty() {
             return Ok(());
         }
@@ -558,13 +563,18 @@ fn map_http_status(status: StatusCode, headers: &HeaderMap, body: &str) -> PsnEr
 }
 
 fn truncate_error_body(body: &str) -> String {
-    let trimmed = body.trim();
-    if trimmed.chars().count() <= 200 {
-        trimmed.to_string()
-    } else {
-        let prefix: String = trimmed.chars().take(197).collect();
-        format!("{prefix}...")
+    truncate_chars(body.trim(), 200)
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_string();
     }
+    if max_chars <= 3 {
+        return input.chars().take(max_chars).collect();
+    }
+    let prefix: String = input.chars().take(max_chars - 3).collect();
+    format!("{prefix}...")
 }
 
 pub(crate) fn parse_basic_presence_online(json: &Value, allowed_platforms: &[String]) -> bool {
@@ -737,7 +747,7 @@ fn parse_group_summaries(json: &Value) -> Vec<PsnGroupSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::extract::State;
+    use axum::extract::{Query, State};
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
@@ -764,24 +774,31 @@ mod tests {
         let app = Router::new()
             .route(
                 "/api/authz/v3/oauth/authorize",
-                get(|headers: HeaderMap| async move {
-                    let cookie = headers
-                        .get("cookie")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("");
-                    if cookie.contains("npsso=test-npsso-value") {
-                        (
-                            StatusCode::FOUND,
-                            [(
-                                "location",
-                                "com.scee.psxandroid.sceplwrapper://redirect?code=v3.AUTH_CODE_123&cid=abc",
-                            )],
-                        )
-                            .into_response()
-                    } else {
-                        StatusCode::UNAUTHORIZED.into_response()
-                    }
-                }),
+                get(
+                    |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
+                        let cookie = headers
+                            .get("cookie")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if params.get("redirect_uri").map(String::as_str)
+                            != Some("com.scee.psxandroid.scecompcall://redirect")
+                        {
+                            return StatusCode::BAD_REQUEST.into_response();
+                        }
+                        if cookie.contains("npsso=test-npsso-value") {
+                            (
+                                StatusCode::FOUND,
+                                [(
+                                    "location",
+                                    "com.scee.psxandroid.scecompcall://redirect?code=v3.AUTH_CODE_123&cid=abc",
+                                )],
+                            )
+                                .into_response()
+                        } else {
+                            StatusCode::UNAUTHORIZED.into_response()
+                        }
+                    },
+                ),
             )
             .route(
                 "/api/authz/v3/oauth/token",
@@ -806,6 +823,12 @@ mod tests {
                         }
 
                         assert!(body.contains("code=v3.AUTH_CODE_123"));
+                        assert!(
+                            body.contains(
+                                "redirect_uri=com.scee.psxandroid.scecompcall%3A%2F%2Fredirect"
+                            ),
+                            "unexpected token redirect_uri body: {body}"
+                        );
                         Json(json!({
                             "access_token": "acc-tok-1",
                             "expires_in": 3600,
@@ -1079,6 +1102,55 @@ mod tests {
         assert_eq!(
             groups[0].member_online_ids,
             vec!["bot_account".to_string(), "main_player".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn send_group_message_truncates_multibyte_and_expanded_text_to_240_chars() {
+        let state = Arc::new(MockServerState::default());
+        let base = start_mock_psn_server(Arc::clone(&state)).await;
+
+        let tmp = TempDir::new().unwrap();
+        let client = RustPsnClient::with_base_urls(
+            tmp.path().join("psn_token.json"),
+            format!("{base}/api/authz/v3/oauth"),
+            format!("{base}/api"),
+            format!("{base}/userProfile/v1"),
+        )
+        .unwrap();
+        client.exchange_npsso("test-npsso-value").await.unwrap();
+
+        // Input expands during URL/IP neutralization and contains multi-byte UTF-8 characters.
+        let long_msg = format!(
+            "🔥 Cek https://api.example.com/v1 dan 192.168.1.50 — {}",
+            "🎮 pesan panjang bahasa Indonesia ".repeat(12)
+        );
+        client
+            .send_group_message("grp-1", &long_msg)
+            .await
+            .expect("send_group_message should succeed");
+
+        let sent = state.sent_bodies.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].chars().count() <= PSN_MAX_CHARS,
+            "outbound PSN message exceeded {PSN_MAX_CHARS} chars: {} ({})",
+            sent[0].chars().count(),
+            sent[0]
+        );
+        assert!(sent[0].ends_with("..."), "expected ellipsis truncation: {}", sent[0]);
+        assert!(!sent[0].contains("https://"));
+        assert!(!sent[0].contains("192.168.1.50"));
+    }
+
+    #[test]
+    fn rate_limit_quota_never_exceeds_300_requests_per_15_minutes() {
+        let period_ms = psn_rate_limit_period_ms();
+        let window_ms = PSN_RATE_LIMIT_WINDOW_SECS * 1000;
+        let max_in_window = u64::from(PSN_RATE_LIMIT_BURST) + (window_ms / period_ms);
+        assert!(
+            max_in_window <= u64::from(PSN_RATE_LIMIT_MAX_REQUESTS),
+            "burst ({PSN_RATE_LIMIT_BURST}) + floor({window_ms}/{period_ms}) = {max_in_window} > {PSN_RATE_LIMIT_MAX_REQUESTS}"
         );
     }
 }

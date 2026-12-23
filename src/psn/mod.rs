@@ -371,6 +371,9 @@ impl PsnBridge {
             if self.is_bot_sender(&msg.sender_online_id) {
                 continue;
             }
+            if !self.is_authorized_sender(&msg.sender_online_id) {
+                continue;
+            }
             if msg.created_at_ms < watermark {
                 continue;
             }
@@ -536,6 +539,14 @@ impl PsnBridge {
             .bot_online_id
             .as_deref()
             .is_some_and(|bot| !bot.is_empty() && bot.eq_ignore_ascii_case(sender.trim()))
+    }
+
+    fn is_authorized_sender(&self, sender: &str) -> bool {
+        let expected = self.config.main_online_id.trim();
+        if expected.is_empty() {
+            return true;
+        }
+        sender.trim().eq_ignore_ascii_case(expected)
     }
 
     fn record_transport_outcome<T>(&self, res: &PsnResult<T>) {
@@ -1325,5 +1336,63 @@ mod tests {
         assert!(sent[0].chars().count() <= PSN_MAX_CHARS);
         assert!(sent[0].contains("#1"));
         assert!(sent[1].contains("[OK #1 resolved via mobile]"));
+    }
+
+    #[tokio::test]
+    async fn ignores_unauthorized_third_party_senders_and_allows_main_online_id() {
+        let transport = Arc::new(MockPsnTransport::new());
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(&tmp.path().join("hub.db")).unwrap());
+        let cfg = PsnBridgeConfig {
+            group_id: "grp-test".to_string(),
+            main_online_id: "main_player".to_string(),
+            // Even when bot_online_id is None, only main_online_id may resolve decisions.
+            bot_online_id: None,
+            platforms: vec!["PS5".to_string(), "PS4".to_string()],
+            lang: Lang::En,
+            poll: fast_poll_config(),
+        };
+        let bridge = Arc::new(PsnBridge::new(
+            transport.clone(),
+            Arc::clone(&store),
+            cfg,
+        ));
+
+        let req = store.create_decision(make_decision(RiskLevel::High)).unwrap();
+        let now = Utc::now().timestamp_millis();
+
+        // Third-party stranger and bot account sending `y!` must be ignored.
+        transport.push_poll_result(Ok(vec![
+            PsnMessage {
+                id: "intruder-1".to_string(),
+                sender_online_id: "random_third_party".to_string(),
+                body: "y!".to_string(),
+                created_at_ms: now + 10,
+            },
+            PsnMessage {
+                id: "bot-no-id-1".to_string(),
+                sender_online_id: "bot_account".to_string(),
+                body: "y!".to_string(),
+                created_at_ms: now + 20,
+            },
+        ]));
+        assert_eq!(bridge.poll_once().await.unwrap(), 0);
+        assert_eq!(
+            store.get_decision(&req.id).unwrap().unwrap().request.status,
+            RequestStatus::Pending
+        );
+
+        // Authorized main_online_id (case-insensitive, trimmed) resolves normally.
+        transport.push_poll_result(Ok(vec![PsnMessage {
+            id: "owner-1".to_string(),
+            sender_online_id: "  MAIN_PLAYER ".to_string(),
+            body: "y!".to_string(),
+            created_at_ms: now + 30,
+        }]));
+        assert_eq!(bridge.poll_once().await.unwrap(), 1);
+        assert_eq!(
+            store.get_decision(&req.id).unwrap().unwrap().request.status,
+            RequestStatus::Resolved
+        );
     }
 }
